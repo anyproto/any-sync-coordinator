@@ -94,12 +94,16 @@ func (r *childRecord) afterValid(before, after *list.AclState) error {
 
 // refusal names the error of a record that failed validation. A record on the authority of the
 // parent that lacks permissions answers with the error of the parent: its author's role there is too
-// low. The Owner of the parent has every authority, so its record lacks them for another reason.
+// low. The Owner of the parent has every authority, so its record asks for what no role allows, and
+// answers Forbidden.
 func (r *childRecord) refusal(err error) error {
-	if r.byParent && !r.parent.of(r.author).IsOwner() && errors.Is(err, list.ErrInsufficientPermissions) {
-		return coordinatorproto.ErrParentPermissionDenied
+	if !r.byParent || !errors.Is(err, list.ErrInsufficientPermissions) {
+		return err
 	}
-	return err
+	if r.parent.of(r.author).IsOwner() {
+		return coordinatorproto.ErrForbidden
+	}
+	return coordinatorproto.ErrParentPermissionDenied
 }
 
 // checkRemovalRank refuses a removal on the authority of the parent of an account the author could

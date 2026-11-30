@@ -368,10 +368,16 @@ func TestCoordinator_ChildRemovalByParent(t *testing.T) {
 		// the builder refuses the record; one sent past that check fares no better
 		rec, err := f.childBuilder(t, f.parentOwner).BuildAccountRemoveNoRotate(pubKeys(f.childOwner))
 		require.ErrorIs(t, err, list.ErrInsufficientPermissions)
-		err = f.addToChild(t, f.parentOwner, rec, nil)
-		require.ErrorIs(t, err, list.ErrInsufficientPermissions)
-		require.NotErrorIs(t, err, coordinatorproto.ErrParentPermissionDenied)
+		// the role of the Owner of the parent is not too low: no role removes the owner of the child
+		require.ErrorIs(t, f.addToChild(t, f.parentOwner, rec, nil), coordinatorproto.ErrForbidden)
 		assert.Equal(t, list.AclPermissionsOwner, f.childPermissions(t, f.childOwner))
+	})
+	t.Run("the Owner of the parent does not remove itself this way", func(t *testing.T) {
+		f := newFamilyWithMembers(t)
+		rec, err := f.childBuilder(t, f.parentOwner).BuildAccountRemoveNoRotate(pubKeys(f.parentOwner))
+		require.ErrorIs(t, err, list.ErrInsufficientPermissions)
+		require.ErrorIs(t, f.addToChild(t, f.parentOwner, rec, nil), coordinatorproto.ErrForbidden)
+		assert.Equal(t, list.AclPermissionsWriter, f.childPermissions(t, f.parentOwner))
 	})
 	t.Run("a top-level space has no such removal", func(t *testing.T) {
 		f := newFamilyWithMembers(t)
@@ -476,6 +482,17 @@ func TestCoordinator_ChildOwnerChange(t *testing.T) {
 		expectOwner(f, f.parentAdmin)
 		require.NoError(t, f.changeOwnerAsParent(t, f.parentOwner, f.parentAdmin))
 	})
+	t.Run("the Owner of the parent does not hand the child to the account that owns it", func(t *testing.T) {
+		f := newFamilyWithMembers(t)
+		// the builder refuses the record; one sent past that check answers that no role allows it
+		rec, err := f.childBuilder(t, f.parentOwner).BuildOwnershipChangeByParent(list.OwnershipChangePayload{
+			NewOwner:            f.childOwner.SignKey.GetPublic(),
+			OldOwnerPermissions: list.AclPermissionsAdmin,
+		})
+		require.ErrorIs(t, err, list.ErrInsufficientPermissions)
+		require.ErrorIs(t, f.addToChild(t, f.parentOwner, rec, nil), coordinatorproto.ErrForbidden)
+		assert.Equal(t, list.AclPermissionsOwner, f.childPermissions(t, f.childOwner))
+	})
 	t.Run("the new owner is a member of the child", func(t *testing.T) {
 		f := newFamilyWithMembers(t)
 		// the builder refuses the record; one sent past that check fares no better
@@ -544,4 +561,8 @@ func TestRpcHandler_AclAddRecordChild(t *testing.T) {
 		Metadata:    []byte("metadata"),
 	}}})
 	assert.Equal(t, code(coordinatorproto.ErrorCodes_GuestRoleNotAllowed), send(f.childOwner, rec, err), "a member of the parent added to the child as a guest")
+
+	// the builder refuses this record; it is sent past that check
+	rec, _ = f.childBuilder(t, f.parentOwner).BuildAccountRemoveNoRotate(pubKeys(f.childOwner))
+	assert.Equal(t, code(coordinatorproto.ErrorCodes_Forbidden), send(f.parentOwner, rec, nil), "a removal of the owner of the child by the Owner of the parent")
 }
