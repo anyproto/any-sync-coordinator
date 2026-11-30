@@ -84,11 +84,11 @@ func HasGuestRole(headerType string) bool {
 	return headerType != anyOrganizationType && headerType != anyOrganizationSpaceType
 }
 
-// CheckParent tells whether a space can be the parent of a space that is being signed: it is not
-// deleted, and it is an organization.
+// CheckParent tells whether a space can be the parent of a space that is being signed: it is neither
+// deleted nor in deletion, and it is an organization.
 func CheckParent(parent StatusEntry) error {
 	if parent.Status != SpaceStatusCreated {
-		return coordinatorproto.ErrParentSpaceNotAvailable
+		return coordinatorproto.ErrParentSpaceDeleted
 	}
 	if parent.ParentSpaceId != "" || !canParent(parent.Type, parent.HeaderType) {
 		return coordinatorproto.ErrParentSpaceInvalid

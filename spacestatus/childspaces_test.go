@@ -137,13 +137,13 @@ func TestSpaceStatus_NewChildStatus(t *testing.T) {
 		fx := newChildFixture(t)
 		fx.newParent(t, parentId, owner)
 		fx.setPending(t, parentId, owner)
-		require.ErrorIs(t, fx.newChild(childId, creator, parentId), coordinatorproto.ErrParentSpaceNotAvailable)
+		require.ErrorIs(t, fx.newChild(childId, creator, parentId), coordinatorproto.ErrParentSpaceDeleted)
 	})
 	t.Run("the parent is deleted", func(t *testing.T) {
 		fx := newChildFixture(t)
 		fx.newParent(t, parentId, owner)
 		fx.finalDelete(t, parentId, SpaceStatusCreated)
-		require.ErrorIs(t, fx.newChild(childId, creator, parentId), coordinatorproto.ErrParentSpaceNotAvailable)
+		require.ErrorIs(t, fx.newChild(childId, creator, parentId), coordinatorproto.ErrParentSpaceDeleted)
 	})
 	t.Run("a registered child is signed again whatever became of its parent", func(t *testing.T) {
 		fx := newChildFixture(t)
@@ -167,9 +167,9 @@ func TestSpaceStatus_NewChildStatus(t *testing.T) {
 
 		fx.setPending(t, childId, creator)
 		fx.setPending(t, parentId, owner)
-		require.ErrorIs(t, fx.forceChild(childId, creator, parentId), coordinatorproto.ErrParentSpaceNotAvailable)
+		require.ErrorIs(t, fx.forceChild(childId, creator, parentId), coordinatorproto.ErrParentSpaceDeleted)
 		fx.finalDelete(t, parentId, SpaceStatusDeletionPending)
-		require.ErrorIs(t, fx.forceChild(childId, creator, parentId), coordinatorproto.ErrParentSpaceNotAvailable)
+		require.ErrorIs(t, fx.forceChild(childId, creator, parentId), coordinatorproto.ErrParentSpaceDeleted)
 		assert.Equal(t, SpaceStatusDeletionPending, status())
 	})
 	t.Run("a deleted child answers that it is deleted before any check of its parent", func(t *testing.T) {
@@ -188,7 +188,7 @@ func TestSpaceStatus_NewChildStatus(t *testing.T) {
 		require.NoError(t, fx.newChild(childId, creator, parentId))
 		fx.finalDelete(t, childId, SpaceStatusCreated)
 		fx.finalDelete(t, parentId, SpaceStatusCreated)
-		require.ErrorIs(t, fx.forceChild(childId, creator, parentId), coordinatorproto.ErrParentSpaceNotAvailable)
+		require.ErrorIs(t, fx.forceChild(childId, creator, parentId), coordinatorproto.ErrParentSpaceDeleted)
 		child, err := fx.Status(ctx, childId)
 		require.NoError(t, err)
 		assert.Equal(t, SpaceStatusDeleted, child.Status)
@@ -666,7 +666,7 @@ func TestSpaceStatus_DeleteParentAndChild(t *testing.T) {
 			if signErr == nil {
 				require.ErrorIs(t, deleteErr, coordinatorproto.ErrSpaceHasChildren, "the child is signed")
 			} else {
-				require.ErrorIs(t, signErr, coordinatorproto.ErrParentSpaceNotAvailable)
+				require.ErrorIs(t, signErr, coordinatorproto.ErrParentSpaceDeleted)
 				require.NoError(t, deleteErr, "the child is refused")
 			}
 		}

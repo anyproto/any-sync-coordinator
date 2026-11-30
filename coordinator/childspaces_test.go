@@ -291,14 +291,14 @@ func TestCoordinator_SpaceSignChild(t *testing.T) {
 		_, _, err := fx.SpaceSign(signCtx, childId, childHeader, false)
 		require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceNotAvailable)
 	})
-	t.Run("the parent is deleted or its deletion is pending", func(t *testing.T) {
-		for _, status := range []int{spacestatus.SpaceStatusDeletionPending, spacestatus.SpaceStatusDeleted} {
+	t.Run("the parent is deleted or in deletion", func(t *testing.T) {
+		for _, status := range []int{spacestatus.SpaceStatusDeletionPending, spacestatus.SpaceStatusDeletionStarted, spacestatus.SpaceStatusDeleted} {
 			fx := newSignFixture(t)
 			expectFirstSign(fx)
 			fx.spaceStatus.EXPECT().Status(signCtx, testParentId).Return(parentEntry(func(e *spacestatus.StatusEntry) { e.Status = status }), nil)
 
 			_, _, err := fx.SpaceSign(signCtx, childId, childHeader, false)
-			require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceNotAvailable)
+			require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceDeleted, "status %d", status)
 			fx.finish(t)
 		}
 	})

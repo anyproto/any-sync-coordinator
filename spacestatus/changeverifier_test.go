@@ -315,7 +315,7 @@ func TestCheckParent(t *testing.T) {
 
 	for _, status := range []int{SpaceStatusDeletionPending, SpaceStatusDeletionStarted, SpaceStatusDeleted} {
 		err := CheckParent(parent(func(e *StatusEntry) { e.Status = status }))
-		require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceNotAvailable, "status %d", status)
+		require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceDeleted, "status %d", status)
 	}
 	for name, change := range map[string]func(e *StatusEntry){
 		"a space of an organization": func(e *StatusEntry) {

@@ -610,8 +610,8 @@ func TestChildScenario_Creation(t *testing.T) {
 		}{
 			"an organization that was never signed":           {notSigned.id, coordinatorproto.ErrParentSpaceNotAvailable},
 			"an organization whose acl is not on the network": {notPushed.id, coordinatorproto.ErrParentSpaceNotAvailable},
-			"an organization whose deletion is pending":       {pending.id, coordinatorproto.ErrParentSpaceNotAvailable},
-			"a deleted organization":                          {deleted.id, coordinatorproto.ErrParentSpaceNotAvailable},
+			"an organization whose deletion is pending":       {pending.id, coordinatorproto.ErrParentSpaceDeleted},
+			"a deleted organization":                          {deleted.id, coordinatorproto.ErrParentSpaceDeleted},
 			"a space of an organization":                      {child.id, coordinatorproto.ErrParentSpaceInvalid},
 			"a regular any.space":                             {regular.id, coordinatorproto.ErrParentSpaceInvalid},
 			"a tech space":                                    {tech.id, coordinatorproto.ErrParentSpaceInvalid},

@@ -332,6 +332,7 @@ func (c *coordinator) checkChildCreator(ctx context.Context, creator crypto.PubK
 	parent, err := c.spaceStatus.Status(ctx, parentSpaceId)
 	if err != nil {
 		if errors.Is(err, coordinatorproto.ErrSpaceNotExists) {
+			// the coordinator does not know the parent
 			return coordinatorproto.ErrParentSpaceNotAvailable
 		}
 		return err

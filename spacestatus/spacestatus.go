@@ -624,6 +624,7 @@ func (s *spaceStatus) parentTx(txCtx mongo.SessionContext, parentSpaceId string)
 	).Decode(&parent)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
+			// the coordinator does not know the parent
 			return StatusEntry{}, coordinatorproto.ErrParentSpaceNotAvailable
 		}
 		return StatusEntry{}, unexpectedOrTransient(err)
