@@ -298,6 +298,10 @@ func TestCoordinator_ChildAdmission(t *testing.T) {
 			"the deletion of the parent is pending": {withStatus(spacestatus.SpaceStatusDeletionPending), coordinatorproto.ErrParentSpaceDeleted},
 			"the deletion of the parent is started": {withStatus(spacestatus.SpaceStatusDeletionStarted), coordinatorproto.ErrParentSpaceDeleted},
 			"the parent is deleted":                 {withStatus(spacestatus.SpaceStatusDeleted), coordinatorproto.ErrParentSpaceDeleted},
+			// the space status answers Unexpected for an error of the database
+			"the status of the parent cannot be read": {func() (spacestatus.StatusEntry, error) {
+				return spacestatus.StatusEntry{}, coordinatorproto.ErrUnexpected
+			}, coordinatorproto.ErrUnexpected},
 		} {
 			t.Run(name, func(t *testing.T) {
 				fx := newAclFixture(t)
