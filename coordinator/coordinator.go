@@ -217,7 +217,7 @@ func (c *coordinator) ownerOfParent(ctx context.Context, spaceId string, account
 	parentOwner, err := c.acl.OwnerPubKey(ctx, entry.ParentSpaceId)
 	if err != nil {
 		if errors.Is(err, consensuserr.ErrLogNotFound) {
-			return "", coordinatorproto.ErrParentSpaceNotAvailable
+			return "", c.parentAclNotFound(ctx, entry.ParentSpaceId)
 		}
 		return "", err
 	}
@@ -352,6 +352,20 @@ func (c *coordinator) checkChildCreator(ctx context.Context, creator crypto.PubK
 		return coordinatorproto.ErrParentPermissionDenied
 	}
 	return nil
+}
+
+// parentAclNotFound names the error of a parent whose acl is not on the network: ParentSpaceDeleted
+// for a parent that is deleted or in deletion, ParentSpaceNotAvailable for any other, whose acl can
+// reach the network later.
+func (c *coordinator) parentAclNotFound(ctx context.Context, parentSpaceId string) error {
+	parent, err := c.spaceStatus.Status(ctx, parentSpaceId)
+	if err != nil && !errors.Is(err, coordinatorproto.ErrSpaceNotExists) {
+		return err
+	}
+	if err == nil && parent.Status != spacestatus.SpaceStatusCreated {
+		return coordinatorproto.ErrParentSpaceDeleted
+	}
+	return coordinatorproto.ErrParentSpaceNotAvailable
 }
 
 func (c *coordinator) childSpacesLimit(ctx context.Context, identity string) (limit uint32, err error) {

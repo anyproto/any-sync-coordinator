@@ -280,41 +280,64 @@ func TestCoordinator_ChildAdmission(t *testing.T) {
 		require.NoError(t, err)
 	})
 	t.Run("without the acl of the parent nobody becomes a member, and the rest goes on", func(t *testing.T) {
-		fx := newAclFixture(t)
-		defer fx.finish(t)
-		owner, member, added := newAccount(t), newAccount(t), newAccount(t)
-		fx.newAcl(t, testChildId, owner)
-		fx.putMembers(t, testChildId, owner, list.AclPermissionsReader, member)
-		fx.expectSpace(spacestatus.StatusEntry{
-			SpaceId:       testChildId,
-			Identity:      owner.SignKey.GetPublic().Account(),
-			Type:          spacestatus.SpaceTypeRegular,
-			HeaderType:    testOrganizationSpaceType,
-			IsShareable:   true,
-			ParentSpaceId: "lost.parent.id",
-		})
-		fx.aclEventLog.EXPECT().AddLog(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-		add := func(permissions list.AclPermissions) error {
-			rec, err := fx.aclOf(t, testChildId, owner).RecordBuilder().BuildAccountsAdd(list.AccountsAddPayload{Additions: []list.AccountAdd{{
-				Identity:    added.SignKey.GetPublic(),
-				Permissions: permissions,
-				Metadata:    []byte("metadata"),
-			}}})
-			_, err = fx.addRecord(t, testChildId, owner, rec, err)
-			return err
+		const lostParentId = "lost.parent.id"
+		withStatus := func(status int) func() (spacestatus.StatusEntry, error) {
+			return func() (spacestatus.StatusEntry, error) {
+				return spacestatus.StatusEntry{SpaceId: lostParentId, Type: spacestatus.SpaceTypeRegular, HeaderType: testOrganizationType, Status: status}, nil
+			}
 		}
+		for name, tc := range map[string]struct {
+			// parent is what the coordinator holds of the parent
+			parent func() (spacestatus.StatusEntry, error)
+			err    error
+		}{
+			"it is yet to reach the network": {withStatus(spacestatus.SpaceStatusCreated), coordinatorproto.ErrParentSpaceNotAvailable},
+			"the coordinator does not know the parent": {func() (spacestatus.StatusEntry, error) {
+				return spacestatus.StatusEntry{}, coordinatorproto.ErrSpaceNotExists
+			}, coordinatorproto.ErrParentSpaceNotAvailable},
+			"the deletion of the parent is pending": {withStatus(spacestatus.SpaceStatusDeletionPending), coordinatorproto.ErrParentSpaceDeleted},
+			"the deletion of the parent is started": {withStatus(spacestatus.SpaceStatusDeletionStarted), coordinatorproto.ErrParentSpaceDeleted},
+			"the parent is deleted":                 {withStatus(spacestatus.SpaceStatusDeleted), coordinatorproto.ErrParentSpaceDeleted},
+		} {
+			t.Run(name, func(t *testing.T) {
+				fx := newAclFixture(t)
+				defer fx.finish(t)
+				owner, member, added := newAccount(t), newAccount(t), newAccount(t)
+				fx.newAcl(t, testChildId, owner)
+				fx.putMembers(t, testChildId, owner, list.AclPermissionsReader, member)
+				fx.expectSpace(spacestatus.StatusEntry{
+					SpaceId:       testChildId,
+					Identity:      owner.SignKey.GetPublic().Account(),
+					Type:          spacestatus.SpaceTypeRegular,
+					HeaderType:    testOrganizationSpaceType,
+					IsShareable:   true,
+					ParentSpaceId: lostParentId,
+				})
+				fx.spaceStatus.EXPECT().Status(gomock.Any(), lostParentId).Return(tc.parent()).AnyTimes()
+				fx.aclEventLog.EXPECT().AddLog(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+				add := func(permissions list.AclPermissions) error {
+					rec, err := fx.aclOf(t, testChildId, owner).RecordBuilder().BuildAccountsAdd(list.AccountsAddPayload{Additions: []list.AccountAdd{{
+						Identity:    added.SignKey.GetPublic(),
+						Permissions: permissions,
+						Metadata:    []byte("metadata"),
+					}}})
+					_, err = fx.addRecord(t, testChildId, owner, rec, err)
+					return err
+				}
 
-		require.ErrorIs(t, add(list.AclPermissionsReader), coordinatorproto.ErrParentSpaceNotAvailable)
-		// the refusal of the guest role does not depend on the acl of the parent
-		require.ErrorIs(t, add(list.AclPermissionsGuest), coordinatorproto.ErrGuestRoleNotAllowed)
-		// nobody has the authority of a parent whose acl cannot be read
-		keyless, err := fx.aclOf(t, testChildId, added).RecordBuilder().BuildAccountRemoveNoRotate(pubKeys(member))
-		_, err = fx.addRecord(t, testChildId, added, keyless, err)
-		require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceNotAvailable)
-		rec, err := fx.aclOf(t, testChildId, owner).RecordBuilder().BuildAccountRemove(removePayload(t, member))
-		_, err = fx.addRecord(t, testChildId, owner, rec, err)
-		require.NoError(t, err)
-		assert.Equal(t, list.AclPermissionsNone, permissionsOf(fx.aclOf(t, testChildId, owner), member))
+				require.ErrorIs(t, add(list.AclPermissionsReader), tc.err)
+				// the refusal of the guest role does not depend on the acl of the parent
+				require.ErrorIs(t, add(list.AclPermissionsGuest), coordinatorproto.ErrGuestRoleNotAllowed)
+				// nobody has the authority of a parent whose acl cannot be read
+				keyless, err := fx.aclOf(t, testChildId, added).RecordBuilder().BuildAccountRemoveNoRotate(pubKeys(member))
+				_, err = fx.addRecord(t, testChildId, added, keyless, err)
+				require.ErrorIs(t, err, tc.err)
+				rec, err := fx.aclOf(t, testChildId, owner).RecordBuilder().BuildAccountRemove(removePayload(t, member))
+				_, err = fx.addRecord(t, testChildId, owner, rec, err)
+				require.NoError(t, err)
+				assert.Equal(t, list.AclPermissionsNone, permissionsOf(fx.aclOf(t, testChildId, owner), member))
+			})
+		}
 	})
 }
 

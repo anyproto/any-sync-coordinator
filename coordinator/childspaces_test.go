@@ -456,13 +456,32 @@ func TestCoordinator_SpaceDeleteChild(t *testing.T) {
 		require.ErrorIs(t, err, coordinatorproto.ErrParentPermissionDenied)
 	})
 	t.Run("the acl of the parent is not on the network", func(t *testing.T) {
-		fx := newFixture(t)
-		defer fx.finish(t)
-		fx.spaceStatus.EXPECT().Status(deleteCtx, testChildId).Return(childEntry(other), nil)
-		fx.acl.EXPECT().OwnerPubKey(deleteCtx, testParentId).Return(nil, consensuserr.ErrLogNotFound)
+		withStatus := func(status int) func() (spacestatus.StatusEntry, error) {
+			return func() (spacestatus.StatusEntry, error) {
+				return parentEntry(func(e *spacestatus.StatusEntry) { e.Status = status }), nil
+			}
+		}
+		for name, tc := range map[string]struct {
+			parent func() (spacestatus.StatusEntry, error)
+			err    error
+		}{
+			"it is yet to reach the network": {withStatus(spacestatus.SpaceStatusCreated), coordinatorproto.ErrParentSpaceNotAvailable},
+			"the coordinator does not know the parent": {func() (spacestatus.StatusEntry, error) {
+				return spacestatus.StatusEntry{}, coordinatorproto.ErrSpaceNotExists
+			}, coordinatorproto.ErrParentSpaceNotAvailable},
+			"the deletion of the parent is pending": {withStatus(spacestatus.SpaceStatusDeletionPending), coordinatorproto.ErrParentSpaceDeleted},
+			"the deletion of the parent is started": {withStatus(spacestatus.SpaceStatusDeletionStarted), coordinatorproto.ErrParentSpaceDeleted},
+			"the parent is deleted":                 {withStatus(spacestatus.SpaceStatusDeleted), coordinatorproto.ErrParentSpaceDeleted},
+		} {
+			fx := newFixture(t)
+			fx.spaceStatus.EXPECT().Status(deleteCtx, testChildId).Return(childEntry(other), nil)
+			fx.acl.EXPECT().OwnerPubKey(deleteCtx, testParentId).Return(nil, consensuserr.ErrLogNotFound)
+			fx.spaceStatus.EXPECT().Status(deleteCtx, testParentId).Return(tc.parent())
 
-		_, err := fx.SpaceDelete(deleteCtx, testChildId, 60, []byte("payload"), "payload.id")
-		require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceNotAvailable)
+			_, err := fx.SpaceDelete(deleteCtx, testChildId, 60, []byte("payload"), "payload.id")
+			require.ErrorIs(t, err, tc.err, name)
+			fx.finish(t)
+		}
 	})
 	t.Run("a top-level space is deleted without a look at any parent", func(t *testing.T) {
 		fx := newFixture(t)

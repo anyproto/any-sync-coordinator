@@ -49,7 +49,7 @@ func (c *coordinator) newChildRecord(ctx context.Context, parentSpaceId string, 
 		return nil
 	})
 	if errors.Is(r.parentErr, consensuserr.ErrLogNotFound) {
-		r.parentErr = coordinatorproto.ErrParentSpaceNotAvailable
+		r.parentErr = c.parentAclNotFound(ctx, parentSpaceId)
 	}
 	return r, nil
 }
