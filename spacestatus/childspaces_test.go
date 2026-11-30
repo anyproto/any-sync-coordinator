@@ -358,6 +358,27 @@ func TestSpaceStatus_ChildSpacesLimit(t *testing.T) {
 		require.NoError(t, fx.signChild("child.1", creator, parentId, true, limits))
 		assert.Equal(t, SpaceStatusCreated, status(t, fx, "child.1"))
 	})
+	t.Run("a child counts whatever became of its parent, among any other spaces of the owner", func(t *testing.T) {
+		fx := newChildFixture(t)
+		fx.newParent(t, parentId, owner)
+		fx.newParent(t, otherParentId, owner)
+		require.NoError(t, fx.NewStatus(ctx, "tech.id", owner, SpaceTypeTech, anyTechSpaceType, false))
+		require.NoError(t, fx.NewStatus(ctx, "space.id", owner, SpaceTypeRegular, anySpaceType, false))
+		limits := newChildLimits().set(owner, 2)
+
+		// an organization and a child in it go into deletion together, as with the account of their owner
+		require.NoError(t, fx.signChild("child.1", creator, parentId, false, limits))
+		fx.setPending(t, "child.1", creator)
+		fx.setPending(t, parentId, owner)
+		require.NoError(t, fx.signChild("child.2", creator, otherParentId, false, limits))
+		require.ErrorIs(t, fx.signChild("child.3", creator, otherParentId, false, limits), coordinatorproto.ErrChildSpacesLimitReached)
+
+		// the deletion of the organization ends before the one of its child
+		fx.finalDelete(t, parentId, SpaceStatusDeletionPending)
+		require.ErrorIs(t, fx.signChild("child.3", creator, otherParentId, false, limits), coordinatorproto.ErrChildSpacesLimitReached)
+		fx.finalDelete(t, "child.1", SpaceStatusDeletionPending)
+		require.NoError(t, fx.signChild("child.3", creator, otherParentId, false, limits))
+	})
 	t.Run("the children of a parent follow a change of its owner", func(t *testing.T) {
 		fx := newChildFixture(t)
 		fx.newParent(t, parentId, owner)

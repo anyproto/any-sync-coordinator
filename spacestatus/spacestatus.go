@@ -659,10 +659,16 @@ func (s *spaceStatus) checkChildSpacesLimitTx(txCtx mongo.SessionContext, owner 
 	return nil
 }
 
-// countChildrenOfOwnerTx counts the children of every space the account owns now, so the children
-// of a parent follow a change of its owner. A child counts until its deletion is final.
+// countChildrenOfOwnerTx counts the children of every organization the account owns now, so the
+// children of a parent follow a change of its owner. A child counts until its deletion is final,
+// whatever became of its parent.
 func (s *spaceStatus) countChildrenOfOwnerTx(txCtx mongo.SessionContext, owner string) (count int64, err error) {
-	cur, err := s.spaces.Find(txCtx, bson.M{"identity": owner}, options.Find().SetProjection(bson.M{"_id": 1}))
+	// only an organization has children, see canParent
+	cur, err := s.spaces.Find(txCtx, bson.M{
+		"identity":   owner,
+		"type":       SpaceTypeRegular,
+		"headerType": anyOrganizationType,
+	}, options.Find().SetProjection(bson.M{"_id": 1}))
 	if err != nil {
 		return 0, err
 	}
