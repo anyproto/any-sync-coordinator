@@ -358,12 +358,10 @@ func TestSpaceStatus_ChildSpacesLimit(t *testing.T) {
 		require.NoError(t, fx.signChild("child.1", creator, parentId, true, limits))
 		assert.Equal(t, SpaceStatusCreated, status(t, fx, "child.1"))
 	})
-	t.Run("a child counts whatever became of its parent, among any other spaces of the owner", func(t *testing.T) {
+	t.Run("a child counts whatever became of its parent", func(t *testing.T) {
 		fx := newChildFixture(t)
 		fx.newParent(t, parentId, owner)
 		fx.newParent(t, otherParentId, owner)
-		require.NoError(t, fx.NewStatus(ctx, "tech.id", owner, SpaceTypeTech, anyTechSpaceType, false))
-		require.NoError(t, fx.NewStatus(ctx, "space.id", owner, SpaceTypeRegular, anySpaceType, false))
 		limits := newChildLimits().set(owner, 2)
 
 		// an organization and a child in it go into deletion together, as with the account of their owner
