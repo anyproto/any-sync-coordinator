@@ -657,9 +657,11 @@ func TestChildScenario_Creation(t *testing.T) {
 		organization := func(h *spacesyncproto.SpaceHeader) { h.SpaceType, h.ParentSpaceId = testOrganizationType, "" }
 		for name, tc := range map[string]struct {
 			change func(h *spacesyncproto.SpaceHeader)
-			err    string
+			// plain is the text of an error that is not one of the coordinator's. Without it the header
+			// is not of a space that can be nested and answers ParentSpaceInvalid.
+			plain string
 		}{
-			"a space of an organization that names no parent": {func(h *spacesyncproto.SpaceHeader) { h.ParentSpaceId = "" }, "requires a parent space"},
+			"a space of an organization that names no parent": {func(h *spacesyncproto.SpaceHeader) { h.ParentSpaceId = "" }, ""},
 			"a space of an organization without fileproto v2": {func(h *spacesyncproto.SpaceHeader) {
 				child(h)
 				h.FileprotoVersion = noFileProto
@@ -667,7 +669,7 @@ func TestChildScenario_Creation(t *testing.T) {
 			"a space of an organization without a timestamp": {func(h *spacesyncproto.SpaceHeader) {
 				child(h)
 				h.Timestamp = 0
-			}, "requires a timestamp"},
+			}, ""},
 			"an organization without fileproto v2": {func(h *spacesyncproto.SpaceHeader) {
 				organization(h)
 				h.FileprotoVersion = noFileProto
@@ -675,13 +677,16 @@ func TestChildScenario_Creation(t *testing.T) {
 			"an organization without a timestamp": {func(h *spacesyncproto.SpaceHeader) {
 				organization(h)
 				h.Timestamp = 0
-			}, "requires a timestamp"},
+			}, ""},
 		} {
 			spaceId, header := newRawHeader(t, o.writer, tc.change)
 			err := n.signOnly(o.writer, space{id: spaceId, header: header}, false)
-			require.ErrorContains(t, err, tc.err, name)
-			// the error is not one of the coordinator's
-			assert.Zero(t, rpcerr.Code(err), name)
+			if tc.plain == "" {
+				require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceInvalid, name)
+			} else {
+				require.ErrorContains(t, err, tc.plain, name)
+				assert.Zero(t, rpcerr.Code(err), name)
+			}
 			assert.False(t, n.registered(spaceId), name)
 		}
 	})

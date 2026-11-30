@@ -174,7 +174,7 @@ func TestVerifySpaceHeader(t *testing.T) {
 				SpaceType:        tp,
 				FileprotoVersion: spacesyncproto.SpaceFileProtoVersion_SpaceFileProtoVersionV2,
 			}, false))
-			assert.ErrorContains(t, err, "requires a timestamp", tp)
+			assert.ErrorIs(t, err, coordinatorproto.ErrParentSpaceInvalid, tp)
 			assert.Equal(t, tp, headerType)
 		}
 	})
@@ -268,8 +268,7 @@ func TestHeaderParent(t *testing.T) {
 	})
 	t.Run("a space of an organization that names no parent is refused", func(t *testing.T) {
 		_, err := HeaderParent(rawHeader(t, &spacesyncproto.SpaceHeader{Version: v1}), SpaceTypeRegular, anyOrganizationSpaceType)
-		require.ErrorContains(t, err, "requires a parent space")
-		require.NotErrorIs(t, err, coordinatorproto.ErrParentSpaceInvalid)
+		require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceInvalid)
 	})
 	t.Run("a header that is not v1 cannot name a parent", func(t *testing.T) {
 		_, err := HeaderParent(rawHeader(t, &spacesyncproto.SpaceHeader{ParentSpaceId: parentId}), SpaceTypeRegular, anyOrganizationSpaceType)

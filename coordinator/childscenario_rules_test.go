@@ -452,7 +452,7 @@ func TestChildScenario_DerivedParent(t *testing.T) {
 		return space{id: payload.SpaceHeaderWithId.Id, header: payload.SpaceHeaderWithId.RawHeader, root: payload.AclWithId}
 	}
 	derivedOrganization := derive(testOrganizationType)
-	require.ErrorContains(t, n.sign(owner, derivedOrganization, false), "requires a timestamp")
+	require.ErrorIs(t, n.sign(owner, derivedOrganization, false), coordinatorproto.ErrParentSpaceInvalid)
 	assert.False(t, n.registered(derivedOrganization.id))
 
 	derived := derive(testAnySpaceType)

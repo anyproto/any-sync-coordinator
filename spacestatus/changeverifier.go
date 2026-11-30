@@ -110,7 +110,7 @@ func HeaderParent(headerBytes []byte, spaceType SpaceType, headerType string) (p
 	}
 	if header.ParentSpaceId == "" {
 		if headerType == anyOrganizationSpaceType {
-			return "", fmt.Errorf("space type %s requires a parent space", headerType)
+			return "", coordinatorproto.ErrParentSpaceInvalid
 		}
 		return "", nil
 	}
@@ -258,7 +258,7 @@ func VerifySpaceHeader(identity crypto.PubKey, headerBytes []byte) (spaceType Sp
 	case anyOrganizationType, anyOrganizationSpaceType:
 		// a header without a timestamp is of a derived space, and neither type is derived
 		if header.Timestamp == 0 {
-			return 0, headerType, fmt.Errorf("space type %s requires a timestamp", header.SpaceType)
+			return 0, headerType, coordinatorproto.ErrParentSpaceInvalid
 		}
 		if err = verifyOwnAclRoot(identity, header); err != nil {
 			return 0, headerType, err
