@@ -184,7 +184,8 @@ func (r *rpcHandler) SpaceStatusCheckMany(ctx context.Context, req *coordinatorp
 		SharedSpacesLimit: aLimits.SharedSpacesLimit,
 		ChildSpacesLimit:  aLimits.ChildSpacesLimit,
 	}
-	return
+	// a space the coordinator does not know is answered by its payload, not by an error
+	return resp, nil
 }
 
 func (r *rpcHandler) SpaceStatusChange(ctx context.Context, req *coordinatorproto.SpaceStatusChangeRequest) (resp *coordinatorproto.SpaceStatusChangeResponse, err error) {

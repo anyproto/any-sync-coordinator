@@ -60,6 +60,55 @@ func TestRpcHandler_SpaceStatusCheckMany(t *testing.T) {
 		assert.Equal(t, resp.Payloads[0].GetLimits().WriteMembers, aLimits.SpaceMembersWrite)
 		assert.Nil(t, resp.Payloads[1].GetLimits())
 	})
+	t.Run("a space the coordinator does not know answers NotExists in its place, and no error", func(t *testing.T) {
+		const own, shared, unknown = "own", "shared", "unknown"
+		aLimits := accountlimit.Limits{SpaceMembersRead: 4, SpaceMembersWrite: 3, SharedSpacesLimit: 2, ChildSpacesLimit: 5}
+		// payload is what tells the payloads of the three spaces apart
+		type payload struct {
+			status   coordinatorproto.SpaceStatus
+			isShared bool
+			isOwner  bool
+		}
+		expected := map[string]payload{
+			own:     {status: coordinatorproto.SpaceStatus_SpaceStatusCreated, isOwner: true},
+			shared:  {status: coordinatorproto.SpaceStatus_SpaceStatusCreated, isShared: true},
+			unknown: {status: coordinatorproto.SpaceStatus_SpaceStatusNotExists},
+		}
+		for name, spaceIds := range map[string][]string{
+			"the last of the request":           {own, shared, unknown},
+			"the only one":                      {unknown},
+			"between two the coordinator knows": {own, unknown, shared},
+		} {
+			t.Run(name, func(t *testing.T) {
+				fx := newFixture(t)
+				defer fx.finish(t)
+				fx.accountLimit.EXPECT().GetLimits(ctx, pubKey.Account()).Return(aLimits, nil)
+				fx.spaceStatus.EXPECT().Status(ctx, own).Return(spacestatus.StatusEntry{SpaceId: own, Identity: pubKey.Account()}, nil).AnyTimes()
+				fx.spaceStatus.EXPECT().Status(ctx, shared).Return(spacestatus.StatusEntry{SpaceId: shared, Identity: "other account", IsShareable: true}, nil).AnyTimes()
+				fx.spaceStatus.EXPECT().Status(ctx, unknown).Return(spacestatus.StatusEntry{}, coordinatorproto.ErrSpaceNotExists).AnyTimes()
+
+				resp, err := fx.drpcHandler.SpaceStatusCheckMany(ctx, &coordinatorproto.SpaceStatusCheckManyRequest{SpaceIds: spaceIds})
+				require.NoError(t, err)
+				require.NotNil(t, resp)
+
+				var want, got []payload
+				for _, spaceId := range spaceIds {
+					want = append(want, expected[spaceId])
+				}
+				for _, p := range resp.Payloads {
+					got = append(got, payload{
+						status:   p.Status,
+						isShared: p.IsShared,
+						isOwner:  p.Permissions == coordinatorproto.SpacePermissions_SpacePermissionsOwner,
+					})
+				}
+				assert.Equal(t, want, got)
+				require.NotNil(t, resp.AccountLimits)
+				assert.Equal(t, aLimits.SharedSpacesLimit, resp.AccountLimits.SharedSpacesLimit)
+				assert.Equal(t, aLimits.ChildSpacesLimit, resp.AccountLimits.ChildSpacesLimit)
+			})
+		}
+	})
 }
 
 func TestRpcHandler_EventLog(t *testing.T) {
