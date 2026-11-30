@@ -39,11 +39,15 @@ type SpaceLimits struct {
 	SpaceMembersRead  uint32 `yaml:"spaceMembersRead" bson:"spaceMembersRead"`
 	SpaceMembersWrite uint32 `yaml:"spaceMembersWrite" bson:"spaceMembersWrite"`
 	SharedSpacesLimit uint32 `yaml:"sharedSpacesLimit" bson:"sharedSpacesLimit"`
+	// ChildSpacesLimit caps the child spaces of all the spaces an account owns; 0 allows none
+	ChildSpacesLimit uint32 `yaml:"childSpacesLimit" bson:"childSpacesLimit"`
 	// FileStorageLimitBytes is the default account file-storage pool for
 	// identities without an explicit accountLimit document (files v2).
 	FileStorageLimitBytes uint64 `yaml:"fileStorageLimitBytes" bson:"fileStorageLimitBytes"`
 }
 
+// Limits are the limits of an account as its document stores them. Every update stores
+// ChildSpacesLimit: 0 allows no child spaces, and a document without the field reads 0.
 type Limits struct {
 	Identity          string    `bson:"_id"`
 	Reason            string    `bson:"reason"`
@@ -51,6 +55,7 @@ type Limits struct {
 	SpaceMembersRead  uint32    `bson:"spaceMembersRead"`
 	SpaceMembersWrite uint32    `bson:"spaceMembersWrite"`
 	SharedSpacesLimit uint32    `bson:"sharedSpacesLimit"`
+	ChildSpacesLimit  uint32    `bson:"childSpacesLimit"`
 	UpdatedTime       time.Time `bson:"updatedTime"`
 }
 
@@ -129,6 +134,7 @@ func (al *accountLimit) GetLimits(ctx context.Context, identity string) (limits 
 		SpaceMembersRead:  al.defaultLimits.SpaceMembersRead,
 		SpaceMembersWrite: al.defaultLimits.SpaceMembersWrite,
 		SharedSpacesLimit: al.defaultLimits.SharedSpacesLimit,
+		ChildSpacesLimit:  al.defaultLimits.ChildSpacesLimit,
 		FileStorageBytes:  al.defaultLimits.FileStorageLimitBytes,
 		UpdatedTime:       time.Now(),
 	}, nil
