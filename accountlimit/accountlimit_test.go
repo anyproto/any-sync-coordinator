@@ -74,27 +74,30 @@ func TestAccountLimit_ChildSpacesLimit(t *testing.T) {
 		return limits.ChildSpacesLimit
 	}
 
-	t.Run("limits set without it take the default", func(t *testing.T) {
-		require.NoError(t, fx.SetLimits(ctx, Limits{Identity: "unset", SharedSpacesLimit: 3}))
-		assert.Equal(t, defaultLimit, childSpacesLimit("unset"))
+	t.Run("an account without a document takes the default", func(t *testing.T) {
+		assert.Equal(t, defaultLimit, childSpacesLimit("none"))
 	})
-	t.Run("a document written without the field takes the default", func(t *testing.T) {
+	t.Run("limits set without it store 0", func(t *testing.T) {
+		require.NoError(t, fx.SetLimits(ctx, Limits{Identity: "unset", SharedSpacesLimit: 3}))
+		assert.Equal(t, uint32(0), childSpacesLimit("unset"))
+	})
+	t.Run("a document written without the field reads 0", func(t *testing.T) {
 		coll := fx.a.MustComponent(db.CName).(db.Database).Db().Collection(collName)
 		_, err := coll.InsertOne(ctx, bson.M{"_id": "old", "sharedSpacesLimit": 3})
 		require.NoError(t, err)
-		assert.Equal(t, defaultLimit, childSpacesLimit("old"))
+		assert.Equal(t, uint32(0), childSpacesLimit("old"))
 		limits, err := fx.GetLimits(ctx, "old")
 		require.NoError(t, err)
 		assert.Equal(t, uint32(3), limits.SharedSpacesLimit)
 	})
-	t.Run("an update without it keeps the stored value", func(t *testing.T) {
+	t.Run("a set of 0 replaces the stored value", func(t *testing.T) {
 		require.NoError(t, fx.SetLimits(ctx, Limits{Identity: "set", SharedSpacesLimit: 3, ChildSpacesLimit: 9}))
 		assert.Equal(t, uint32(9), childSpacesLimit("set"))
 		require.NoError(t, fx.SetLimits(ctx, Limits{Identity: "set", SharedSpacesLimit: 5}))
 		limits, err := fx.GetLimits(ctx, "set")
 		require.NoError(t, err)
 		assert.Equal(t, uint32(5), limits.SharedSpacesLimit)
-		assert.Equal(t, uint32(9), limits.ChildSpacesLimit)
+		assert.Equal(t, uint32(0), limits.ChildSpacesLimit)
 		require.NoError(t, fx.SetLimits(ctx, Limits{Identity: "set", SharedSpacesLimit: 5, ChildSpacesLimit: 2}))
 		assert.Equal(t, uint32(2), childSpacesLimit("set"))
 	})

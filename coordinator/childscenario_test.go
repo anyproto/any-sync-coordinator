@@ -880,6 +880,7 @@ func TestChildScenario_Limit(t *testing.T) {
 	t.Run("an account without a limit has no children", func(t *testing.T) {
 		n := newNetwork(t, accountlimit.SpaceLimits{SharedSpacesLimit: 10})
 		o := n.newOrg()
+		assert.Equal(t, uint32(0), n.accountLimits(o.owner).ChildSpacesLimit)
 		child, err := n.createChild(o.owner, o.parent.id)
 		require.ErrorIs(t, err, coordinatorproto.ErrChildSpacesLimitReached)
 		assert.False(t, n.registered(child.id))

@@ -24,40 +24,52 @@ import (
 	"github.com/anyproto/any-sync-coordinator/spacestatus"
 )
 
-// A childSpacesLimit that a limits document stores as 0, or does not store, is the configured default,
-// and an update that carries 0 keeps the stored value.
+// An account without a limits document takes the configured childSpacesLimit. A document holds its
+// own: limits set without it store 0, a document without the field reads 0, and 0 allows no child.
 func TestChildScenario_ChildSpacesLimitDocument(t *testing.T) {
 	n := newNetwork(t, accountlimit.SpaceLimits{SharedSpacesLimit: 10, ChildSpacesLimit: 2})
+	// setLimits sets limits of the owner as the payment node does, with this childSpacesLimit
+	setLimits := func(o org, childSpacesLimit uint32) {
+		n.setLimits(o.owner, &coordinatorproto.AccountLimitsSetRequest{SharedSpacesLimit: 5, SpaceMembersRead: 100, SpaceMembersWrite: 100, ChildSpacesLimit: childSpacesLimit})
+		assert.Equal(t, uint32(5), n.accountLimits(o.owner).SharedSpacesLimit)
+		assert.Equal(t, childSpacesLimit, n.accountLimits(o.owner).ChildSpacesLimit)
+	}
+	refused := func(o org) {
+		child, err := n.createChild(o.writer, o.parent.id)
+		require.ErrorIs(t, err, coordinatorproto.ErrChildSpacesLimitReached)
+		assert.False(t, n.registered(child.id))
+	}
+
 	o := n.newOrg()
 	assert.Equal(t, uint32(2), n.accountLimits(o.owner).ChildSpacesLimit)
-
-	// the payment node sets limits of the owner, and leaves out the child spaces
-	n.setLimits(o.owner, &coordinatorproto.AccountLimitsSetRequest{SharedSpacesLimit: 5, SpaceMembersRead: 100, SpaceMembersWrite: 100})
-	assert.Equal(t, uint32(2), n.accountLimits(o.owner).ChildSpacesLimit)
 	n.mustCreateChild(o.writer, o.parent.id)
 	n.mustCreateChild(o.writer, o.parent.id)
-	_, err := n.createChild(o.writer, o.parent.id)
-	require.ErrorIs(t, err, coordinatorproto.ErrChildSpacesLimitReached)
+	refused(o)
 
-	n.setLimits(o.owner, &coordinatorproto.AccountLimitsSetRequest{SharedSpacesLimit: 5, SpaceMembersRead: 100, SpaceMembersWrite: 100, ChildSpacesLimit: 3})
-	assert.Equal(t, uint32(3), n.accountLimits(o.owner).ChildSpacesLimit)
+	setLimits(o, 3)
 	n.mustCreateChild(o.writer, o.parent.id)
 
-	n.setLimits(o.owner, &coordinatorproto.AccountLimitsSetRequest{SharedSpacesLimit: 6, SpaceMembersRead: 100, SpaceMembersWrite: 100})
-	assert.Equal(t, uint32(6), n.accountLimits(o.owner).SharedSpacesLimit)
-	assert.Equal(t, uint32(3), n.accountLimits(o.owner).ChildSpacesLimit)
+	// limits set without the child spaces take the place of the stored ones
+	setLimits(o, 0)
+	refused(o)
+
+	// at a stored 0 the first child is refused
+	empty := n.newOrg()
+	setLimits(empty, 3)
+	setLimits(empty, 0)
+	refused(empty)
 
 	// a limits document written before the child spaces were counted
 	other := n.newOrg()
-	_, err = n.db.Db().Collection("accountLimit").InsertOne(context.Background(), bson.M{
+	_, err := n.db.Db().Collection("accountLimit").InsertOne(context.Background(), bson.M{
 		"_id":               accountOf(other.owner),
 		"spaceMembersRead":  100,
 		"spaceMembersWrite": 100,
 		"sharedSpacesLimit": 5,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, uint32(2), n.accountLimits(other.owner).ChildSpacesLimit)
-	n.mustCreateChild(other.writer, other.parent.id)
+	assert.Equal(t, uint32(0), n.accountLimits(other.owner).ChildSpacesLimit)
+	refused(other)
 }
 
 // finalisingStatus is the space status of the coordinator, with the deleter making the deletion of one
