@@ -408,6 +408,9 @@ func (c *coordinator) MakeSpaceShareable(ctx context.Context, spaceId string) (e
 	if statusEntry.Identity != pubKey.Account() {
 		return coordinatorproto.ErrForbidden
 	}
+	if statusEntry.Status != spacestatus.SpaceStatusCreated {
+		return coordinatorproto.ErrSpaceIsDeleted
+	}
 	if statusEntry.IsShareable {
 		return nil
 	}

@@ -563,6 +563,10 @@ func (s *spaceStatus) MakeShareable(ctx context.Context, spaceId string, spaceTy
 		if err != nil {
 			return err
 		}
+		// a space in deletion, alone or with its account, stays as it is
+		if entry.Status != SpaceStatusCreated {
+			return coordinatorproto.ErrSpaceIsDeleted
+		}
 		// already shareable
 		if entry.IsShareable {
 			return nil

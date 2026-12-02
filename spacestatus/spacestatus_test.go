@@ -862,6 +862,29 @@ func TestSpaceStatus_MakeShareable(t *testing.T) {
 
 		require.NoError(t, fx.MakeShareable(ctx, "space.2", SpaceTypeRegular, 3))
 	})
+	t.Run("space in deletion", func(t *testing.T) {
+		fx := newFixture(t, 0, 0)
+		defer fx.Finish(t)
+
+		_, identity, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		require.NoError(t, fx.NewStatus(ctx, "tech", identity, SpaceTypeTech, "", false))
+		require.NoError(t, fx.NewStatus(ctx, "space.0", identity, SpaceTypeRegular, "", false))
+		_, err = fx.AccountDelete(ctx, AccountDeletion{
+			DeletionPayload:   []byte("payload"),
+			DeletionPayloadId: "id",
+			AccountInfo:       AccountInfo{Identity: identity},
+		})
+		require.NoError(t, err)
+
+		require.ErrorIs(t, fx.MakeShareable(ctx, "space.0", SpaceTypeRegular, 2), coordinatorproto.ErrSpaceIsDeleted)
+		entry, err := fx.Status(ctx, "space.0")
+		require.NoError(t, err)
+		assert.False(t, entry.IsShareable)
+
+		require.NoError(t, fx.AccountRevertDeletion(ctx, AccountInfo{Identity: identity}))
+		require.NoError(t, fx.MakeShareable(ctx, "space.0", SpaceTypeRegular, 2))
+	})
 }
 
 func TestSpaceStatus_MakeUnshareable(t *testing.T) {
