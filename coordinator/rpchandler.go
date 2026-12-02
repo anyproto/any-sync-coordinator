@@ -157,17 +157,16 @@ func (r *rpcHandler) SpaceStatusCheckMany(ctx context.Context, req *coordinatorp
 		WriteMembers: aLimits.SpaceMembersWrite,
 	}
 
-	var status spacestatus.StatusEntry
 	for _, spaceId := range req.SpaceIds {
-		status, err = r.c.StatusCheck(ctx, spaceId)
-		if err != nil {
-			if errors.Is(err, coordinatorproto.ErrSpaceNotExists) {
+		status, sErr := r.c.StatusCheck(ctx, spaceId)
+		if sErr != nil {
+			if errors.Is(sErr, coordinatorproto.ErrSpaceNotExists) {
 				resp.Payloads = append(resp.Payloads, &coordinatorproto.SpaceStatusPayload{
 					Status: coordinatorproto.SpaceStatus_SpaceStatusNotExists,
 				})
 				continue
 			}
-			return nil, err
+			return nil, sErr
 		}
 		st := r.convertStatus(status)
 		if status.Identity == accountIdentity {
