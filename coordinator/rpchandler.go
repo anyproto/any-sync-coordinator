@@ -79,7 +79,12 @@ func (r *rpcHandler) AccountRevertDeletion(ctx context.Context, request *coordin
 func (r *rpcHandler) convertStatus(status spacestatus.StatusEntry) *coordinatorproto.SpaceStatusPayload {
 	var timestamp int64
 	if status.Status != spacestatus.SpaceStatusCreated {
-		timestamp = time.Unix(status.DeletionTimestamp, 0).Add(r.c.deletionPeriod).Unix()
+		// the date the deleter acts on; records without one fall back to
+		// the request time plus the configured period, as the deleter does
+		timestamp = status.ToBeDeletedTimestamp
+		if timestamp == 0 {
+			timestamp = time.Unix(status.DeletionTimestamp, 0).Add(r.c.deletionPeriod).Unix()
+		}
 	}
 	return &coordinatorproto.SpaceStatusPayload{
 		Status:            coordinatorproto.SpaceStatus(status.Status),
