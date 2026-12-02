@@ -749,6 +749,51 @@ func TestSpaceStatus_AccountDelete(t *testing.T) {
 		fx.Run()
 		time.Sleep(time.Second)
 		checkStatuses(t, fx, new, tm, SpaceStatusDeleted)
+		err = fx.NewStatus(ctx, "space.after", identity, SpaceTypeRegular, "", false)
+		require.Equal(t, coordinatorproto.ErrAccountIsDeleted, err)
+		err = fx.NewStatus(ctx, "tech.after", identity, SpaceTypeTech, "", false)
+		require.Equal(t, coordinatorproto.ErrAccountIsDeleted, err)
+		err = fx.NewStatus(ctx, "space0", identity, SpaceTypeRegular, "", false)
+		require.Equal(t, coordinatorproto.ErrSpaceIsDeleted, err)
+		err = fx.NewStatus(ctx, "space0", identity, SpaceTypeRegular, "", true)
+		require.Equal(t, coordinatorproto.ErrAccountIsDeleted, err)
+	})
+	t.Run("deleted legacy personal space is not a deleted account", func(t *testing.T) {
+		fx := newFixture(t, 0, 0)
+		defer fx.Finish(t)
+		_, err := fx.SpaceStatus.(*spaceStatus).spaces.InsertOne(ctx, bson.M{
+			"identity": identity.Account(),
+			"status":   SpaceStatusDeleted,
+			"_id":      "personal",
+		})
+		require.NoError(t, err)
+		require.NoError(t, fx.NewStatus(ctx, "tech", identity, SpaceTypeTech, "", false))
+		require.NoError(t, fx.NewStatus(ctx, "space.after", identity, SpaceTypeRegular, "", false))
+	})
+	t.Run("test account delete - deleted, live tech space keeps registering", func(t *testing.T) {
+		fx := newFixture(t, 0, 0)
+		defer fx.Finish(t)
+		new := 2
+		generateAccount(t, fx, new)
+		tm, err := fx.AccountDelete(ctx, AccountDeletion{
+			DeletionPayload:   []byte("payload"),
+			DeletionPayloadId: "id",
+			AccountInfo: AccountInfo{
+				Identity: identity,
+			},
+		})
+		require.NoError(t, err)
+		fx.Run()
+		time.Sleep(time.Second)
+		checkStatuses(t, fx, new, tm, SpaceStatusDeleted)
+		_, err = fx.SpaceStatus.(*spaceStatus).spaces.InsertOne(ctx, insertNewSpaceOp{
+			Identity: identity.Account(),
+			Status:   SpaceStatusCreated,
+			Type:     SpaceTypeTech,
+			SpaceId:  "tech.live",
+		})
+		require.NoError(t, err)
+		require.NoError(t, fx.NewStatus(ctx, "space.after", identity, SpaceTypeRegular, "", false))
 	})
 }
 
