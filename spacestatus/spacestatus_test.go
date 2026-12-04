@@ -165,6 +165,28 @@ func TestSpaceStatus_StatusOperations(t *testing.T) {
 
 		})
 	})
+	t.Run("new status force, revive fails", func(t *testing.T) {
+		fx := newFixture(t, 1, 0)
+		fx.Run()
+		defer fx.Finish(t)
+		_, owner, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		spaceId := "spaceId"
+
+		require.NoError(t, fx.NewStatus(ctx, spaceId, identity, SpaceTypeRegular, "", false))
+		require.NoError(t, fx.ChangeOwner(ctx, spaceId, owner.Account()))
+		_, err = fx.SpaceStatus.(*spaceStatus).setStatus(ctx, StatusChange{
+			Status:  SpaceStatusDeleted,
+			SpaceId: spaceId,
+		}, SpaceStatusCreated)
+		require.NoError(t, err)
+
+		err = fx.NewStatus(ctx, spaceId, identity, SpaceTypeRegular, "", true)
+		require.Equal(t, coordinatorproto.ErrSpaceIsDeleted, err)
+		res, err := fx.Status(ctx, spaceId)
+		require.NoError(t, err)
+		require.Equal(t, SpaceStatusDeleted, res.Status)
+	})
 	t.Run("pending status", func(t *testing.T) {
 		fx := newFixture(t, 1, 0)
 		fx.Run()
@@ -749,6 +771,78 @@ func TestSpaceStatus_AccountDelete(t *testing.T) {
 		fx.Run()
 		time.Sleep(time.Second)
 		checkStatuses(t, fx, new, tm, SpaceStatusDeleted)
+		err = fx.NewStatus(ctx, "space.after", identity, SpaceTypeRegular, "", false)
+		require.Equal(t, coordinatorproto.ErrAccountIsDeleted, err)
+		err = fx.NewStatus(ctx, "tech.after", identity, SpaceTypeTech, "", false)
+		require.Equal(t, coordinatorproto.ErrAccountIsDeleted, err)
+		err = fx.NewStatus(ctx, "space0", identity, SpaceTypeRegular, "", false)
+		require.Equal(t, coordinatorproto.ErrSpaceIsDeleted, err)
+		err = fx.NewStatus(ctx, "space0", identity, SpaceTypeRegular, "", true)
+		require.Equal(t, coordinatorproto.ErrAccountIsDeleted, err)
+	})
+	t.Run("deleted legacy personal space is not a deleted account", func(t *testing.T) {
+		fx := newFixture(t, 0, 0)
+		defer fx.Finish(t)
+		_, err := fx.SpaceStatus.(*spaceStatus).spaces.InsertOne(ctx, bson.M{
+			"identity": identity.Account(),
+			"status":   SpaceStatusDeleted,
+			"_id":      "personal",
+		})
+		require.NoError(t, err)
+		require.NoError(t, fx.NewStatus(ctx, "tech", identity, SpaceTypeTech, "", false))
+		require.NoError(t, fx.NewStatus(ctx, "space.after", identity, SpaceTypeRegular, "", false))
+	})
+	t.Run("deleted legacy account registers no new space", func(t *testing.T) {
+		fx := newFixture(t, 0, 0)
+		defer fx.Finish(t)
+		_, err := fx.SpaceStatus.(*spaceStatus).spaces.InsertOne(ctx, bson.M{
+			"identity": identity.Account(),
+			"status":   SpaceStatusCreated,
+			"_id":      "personal",
+		})
+		require.NoError(t, err)
+		_, err = fx.AccountDelete(ctx, AccountDeletion{
+			DeletionPayload:   []byte("payload"),
+			DeletionPayloadId: "id",
+			AccountInfo: AccountInfo{
+				Identity: identity,
+			},
+		})
+		require.NoError(t, err)
+		fx.Run()
+		time.Sleep(time.Second)
+		status, err := fx.Status(ctx, "personal")
+		require.NoError(t, err)
+		require.Equal(t, SpaceStatusDeleted, status.Status)
+		err = fx.NewStatus(ctx, "tech.after", identity, SpaceTypeTech, "", false)
+		require.Equal(t, coordinatorproto.ErrAccountIsDeleted, err)
+		err = fx.NewStatus(ctx, "space.after", identity, SpaceTypeRegular, "", false)
+		require.Equal(t, coordinatorproto.ErrAccountIsDeleted, err)
+	})
+	t.Run("test account delete - deleted, live tech space keeps registering", func(t *testing.T) {
+		fx := newFixture(t, 0, 0)
+		defer fx.Finish(t)
+		new := 2
+		generateAccount(t, fx, new)
+		tm, err := fx.AccountDelete(ctx, AccountDeletion{
+			DeletionPayload:   []byte("payload"),
+			DeletionPayloadId: "id",
+			AccountInfo: AccountInfo{
+				Identity: identity,
+			},
+		})
+		require.NoError(t, err)
+		fx.Run()
+		time.Sleep(time.Second)
+		checkStatuses(t, fx, new, tm, SpaceStatusDeleted)
+		_, err = fx.SpaceStatus.(*spaceStatus).spaces.InsertOne(ctx, insertNewSpaceOp{
+			Identity: identity.Account(),
+			Status:   SpaceStatusCreated,
+			Type:     SpaceTypeTech,
+			SpaceId:  "tech.live",
+		})
+		require.NoError(t, err)
+		require.NoError(t, fx.NewStatus(ctx, "space.after", identity, SpaceTypeRegular, "", false))
 	})
 }
 
@@ -816,6 +910,29 @@ func TestSpaceStatus_MakeShareable(t *testing.T) {
 		require.ErrorIs(t, fx.MakeShareable(ctx, "space.2", SpaceTypeRegular, 2), coordinatorproto.ErrSpaceLimitReached)
 
 		require.NoError(t, fx.MakeShareable(ctx, "space.2", SpaceTypeRegular, 3))
+	})
+	t.Run("space in deletion", func(t *testing.T) {
+		fx := newFixture(t, 0, 0)
+		defer fx.Finish(t)
+
+		_, identity, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		require.NoError(t, fx.NewStatus(ctx, "tech", identity, SpaceTypeTech, "", false))
+		require.NoError(t, fx.NewStatus(ctx, "space.0", identity, SpaceTypeRegular, "", false))
+		_, err = fx.AccountDelete(ctx, AccountDeletion{
+			DeletionPayload:   []byte("payload"),
+			DeletionPayloadId: "id",
+			AccountInfo:       AccountInfo{Identity: identity},
+		})
+		require.NoError(t, err)
+
+		require.ErrorIs(t, fx.MakeShareable(ctx, "space.0", SpaceTypeRegular, 2), coordinatorproto.ErrSpaceIsDeleted)
+		entry, err := fx.Status(ctx, "space.0")
+		require.NoError(t, err)
+		assert.False(t, entry.IsShareable)
+
+		require.NoError(t, fx.AccountRevertDeletion(ctx, AccountInfo{Identity: identity}))
+		require.NoError(t, fx.MakeShareable(ctx, "space.0", SpaceTypeRegular, 2))
 	})
 }
 

@@ -81,6 +81,17 @@ func TestCoordinator_MakeSpaceShareable(t *testing.T) {
 		}, nil)
 		require.NoError(t, fx.MakeSpaceShareable(ctx, spaceId))
 	})
+	t.Run("in deletion", func(t *testing.T) {
+		fx := newFixture(t)
+		defer fx.finish(t)
+		fx.spaceStatus.EXPECT().Status(ctx, spaceId).Return(spacestatus.StatusEntry{
+			SpaceId:     spaceId,
+			Identity:    pubKey.Account(),
+			Status:      spacestatus.SpaceStatusDeletionPending,
+			IsShareable: true,
+		}, nil)
+		require.ErrorIs(t, fx.MakeSpaceShareable(ctx, spaceId), coordinatorproto.ErrSpaceIsDeleted)
+	})
 	t.Run("success", func(t *testing.T) {
 		fx := newFixture(t)
 		defer fx.finish(t)
