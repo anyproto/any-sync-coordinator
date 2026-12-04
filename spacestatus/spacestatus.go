@@ -457,10 +457,18 @@ func (s *spaceStatus) accountStatusFindTx(txCtx mongo.SessionContext, identity s
 	return s.existsTx(txCtx, newTechAccountQuery(identity, status))
 }
 
-// accountDeletedTx reports a deleted account: a tech space is deleted and
-// no tech space is live.
+// accountDeletedTx reports a deleted account: a tech space, or a legacy
+// untyped space deleted with its account, is deleted and no tech-like
+// space is live.
 func (s *spaceStatus) accountDeletedTx(txCtx mongo.SessionContext, identity string) (bool, error) {
-	deleted, err := s.existsTx(txCtx, bson.M{"identity": identity, "type": SpaceTypeTech, "status": SpaceStatusDeleted})
+	deleted, err := s.existsTx(txCtx, bson.M{
+		"identity": identity,
+		"status":   SpaceStatusDeleted,
+		"$or": []bson.M{
+			{"type": SpaceTypeTech},
+			{"type": bson.M{"$exists": false}, "deletionPayloadType": coordinatorproto.DeletionPayloadType_Account},
+		},
+	})
 	if err != nil || !deleted {
 		return false, err
 	}

@@ -770,6 +770,33 @@ func TestSpaceStatus_AccountDelete(t *testing.T) {
 		require.NoError(t, fx.NewStatus(ctx, "tech", identity, SpaceTypeTech, "", false))
 		require.NoError(t, fx.NewStatus(ctx, "space.after", identity, SpaceTypeRegular, "", false))
 	})
+	t.Run("deleted legacy account registers no new space", func(t *testing.T) {
+		fx := newFixture(t, 0, 0)
+		defer fx.Finish(t)
+		_, err := fx.SpaceStatus.(*spaceStatus).spaces.InsertOne(ctx, bson.M{
+			"identity": identity.Account(),
+			"status":   SpaceStatusCreated,
+			"_id":      "personal",
+		})
+		require.NoError(t, err)
+		_, err = fx.AccountDelete(ctx, AccountDeletion{
+			DeletionPayload:   []byte("payload"),
+			DeletionPayloadId: "id",
+			AccountInfo: AccountInfo{
+				Identity: identity,
+			},
+		})
+		require.NoError(t, err)
+		fx.Run()
+		time.Sleep(time.Second)
+		status, err := fx.Status(ctx, "personal")
+		require.NoError(t, err)
+		require.Equal(t, SpaceStatusDeleted, status.Status)
+		err = fx.NewStatus(ctx, "tech.after", identity, SpaceTypeTech, "", false)
+		require.Equal(t, coordinatorproto.ErrAccountIsDeleted, err)
+		err = fx.NewStatus(ctx, "space.after", identity, SpaceTypeRegular, "", false)
+		require.Equal(t, coordinatorproto.ErrAccountIsDeleted, err)
+	})
 	t.Run("test account delete - deleted, live tech space keeps registering", func(t *testing.T) {
 		fx := newFixture(t, 0, 0)
 		defer fx.Finish(t)
