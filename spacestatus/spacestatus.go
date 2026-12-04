@@ -549,11 +549,13 @@ func (s *spaceStatus) NewStatus(ctx context.Context, spaceId string, identity cr
 		}
 		if !inserted {
 			if force {
-				_, err = s.setStatusTx(txCtx, StatusChange{
+				if _, err = s.setStatusTx(txCtx, StatusChange{
 					Identity: identity,
 					Status:   SpaceStatusCreated,
 					SpaceId:  spaceId,
-				}, entry.Status)
+				}, entry.Status); err != nil {
+					return err
+				}
 			} else {
 				return coordinatorproto.ErrSpaceIsDeleted
 			}

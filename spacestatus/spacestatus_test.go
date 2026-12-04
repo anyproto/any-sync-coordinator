@@ -165,6 +165,28 @@ func TestSpaceStatus_StatusOperations(t *testing.T) {
 
 		})
 	})
+	t.Run("new status force, revive fails", func(t *testing.T) {
+		fx := newFixture(t, 1, 0)
+		fx.Run()
+		defer fx.Finish(t)
+		_, owner, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		spaceId := "spaceId"
+
+		require.NoError(t, fx.NewStatus(ctx, spaceId, identity, SpaceTypeRegular, "", false))
+		require.NoError(t, fx.ChangeOwner(ctx, spaceId, owner.Account()))
+		_, err = fx.SpaceStatus.(*spaceStatus).setStatus(ctx, StatusChange{
+			Status:  SpaceStatusDeleted,
+			SpaceId: spaceId,
+		}, SpaceStatusCreated)
+		require.NoError(t, err)
+
+		err = fx.NewStatus(ctx, spaceId, identity, SpaceTypeRegular, "", true)
+		require.Equal(t, coordinatorproto.ErrSpaceIsDeleted, err)
+		res, err := fx.Status(ctx, spaceId)
+		require.NoError(t, err)
+		require.Equal(t, SpaceStatusDeleted, res.Status)
+	})
 	t.Run("pending status", func(t *testing.T) {
 		fx := newFixture(t, 1, 0)
 		fx.Run()
