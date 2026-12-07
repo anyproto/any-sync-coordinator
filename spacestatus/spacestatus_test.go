@@ -890,12 +890,25 @@ func TestSpaceStatus_ChangeOwner(t *testing.T) {
 	assert.Equal(t, identity.Account(), otStatus.Identity)
 	assert.Equal(t, 1, hookCalls)
 
-	// StatusMany batch lookup
+	// StatusMany batch lookup (including empty slice)
+	emptyMany, err := fx.StatusMany(ctx, nil)
+	require.NoError(t, err)
+	assert.Empty(t, emptyMany)
+
 	many, err := fx.StatusMany(ctx, []string{spaceId, oneToOneId, "missing.space"})
 	require.NoError(t, err)
 	assert.Len(t, many, 2)
 	assert.Equal(t, newIdentity.Account(), many[spaceId].Identity)
 	assert.Equal(t, SpaceTypeOneToOne, many[oneToOneId].Type)
+
+	// Failing ownerChangeHook rolls back spaces.identity atomically
+	fx.RegisterOwnerChangeHook(func(_ mongo.SessionContext, _, _ string) error {
+		return assert.AnError
+	})
+	require.ErrorIs(t, fx.ChangeOwner(ctx, spaceId, identity.Account()), assert.AnError)
+	rolledBack, err := fx.Status(ctx, spaceId)
+	require.NoError(t, err)
+	assert.Equal(t, newIdentity.Account(), rolledBack.Identity, "failed hook must roll back owner update")
 }
 
 type fixture struct {

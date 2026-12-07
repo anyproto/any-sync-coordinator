@@ -270,8 +270,59 @@ func (f *fileUsage) Report(ctx context.Context, nodeId string, rows []*coordinat
 	if len(models) == 0 {
 		return nil
 	}
-	_, err = f.coll.BulkWrite(ctx, models)
-	return err
+	if _, err = f.coll.BulkWrite(ctx, models); err != nil {
+		return err
+	}
+
+	// 3. Post-write reconciliation against concurrent removeSpaceTx / changeOwnerTx:
+	// Report reads StatusMany outside a multi-document transaction, so a space
+	// deletion or ownership transfer that committed between step 2 and BulkWrite
+	// could otherwise be overwritten by the upsert above. Re-checking StatusMany
+	// after BulkWrite finishes closes both races (zero writes in steady state):
+	// - SpaceStatusDeleted is terminal, so DeleteMany removes any resurrected doc;
+	// - Ownership changes use a CAS filter {"_id": spaceId, "identity": agg.owner}
+	//   so a subsequent transfer (alice -> bob -> carol) is never clobbered back.
+	writtenSpaces := make([]string, 0, len(ownerOrder)+len(memberKeys))
+	writtenSet := make(map[string]struct{}, len(ownerOrder)+len(memberKeys))
+	for _, spaceId := range ownerOrder {
+		writtenSet[spaceId] = struct{}{}
+		writtenSpaces = append(writtenSpaces, spaceId)
+	}
+	for _, k := range memberKeys {
+		if _, ok := writtenSet[k.spaceId]; !ok {
+			writtenSet[k.spaceId] = struct{}{}
+			writtenSpaces = append(writtenSpaces, k.spaceId)
+		}
+	}
+	afterStatuses, err := f.spaceStatus.StatusMany(ctx, writtenSpaces)
+	if err != nil {
+		return err
+	}
+	var reconcile []mongo.WriteModel
+	for _, spaceId := range writtenSpaces {
+		afterSt, ok := afterStatuses[spaceId]
+		if !ok {
+			continue
+		}
+		if afterSt.Status == spacestatus.SpaceStatusDeleted {
+			reconcile = append(reconcile,
+				mongo.NewDeleteManyModel().SetFilter(bson.M{"spaceId": spaceId}))
+			continue
+		}
+		if agg, wasOwner := ownerRows[spaceId]; wasOwner &&
+			afterSt.Type != spacestatus.SpaceTypeOneToOne &&
+			afterSt.Identity != "" && afterSt.Identity != agg.owner {
+			reconcile = append(reconcile,
+				mongo.NewUpdateOneModel().
+					SetFilter(bson.M{"_id": spaceId, "identity": agg.owner}).
+					SetUpdate(bson.M{"$set": bson.M{"identity": afterSt.Identity}}))
+		}
+	}
+	if len(reconcile) > 0 {
+		_, err = f.coll.BulkWrite(ctx, reconcile)
+		return err
+	}
+	return nil
 }
 
 func (f *fileUsage) GetLimits(ctx context.Context, spaceId, identity string) (*coordinatorproto.FileLimitsGetResponse, error) {
@@ -319,9 +370,9 @@ func (f *fileUsage) accountUsage(ctx context.Context, spaceId, identity string) 
 			return 0, 0, err
 		}
 		b := effectiveBytes(doc, f.nodeConf.FileV2NodeIds(doc.SpaceId), now)
-		total += b
+		total = addSaturating(total, b)
 		if spaceId != "" && doc.SpaceId == spaceId {
-			spaceBytes += b
+			spaceBytes = addSaturating(spaceBytes, b)
 		}
 	}
 	return total, spaceBytes, cur.Err()

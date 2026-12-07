@@ -326,6 +326,10 @@ func newFixture(t *testing.T) *fixture {
 					out[id] = st
 				}
 			}
+			if fn := fx.afterStatusMany; fn != nil {
+				fx.afterStatusMany = nil
+				fn()
+			}
 			return out, nil
 		}).AnyTimes()
 
@@ -351,8 +355,9 @@ type fixture struct {
 	accountLimit *mock_accountlimit.MockAccountLimit
 	spaceStatus  *mock_spacestatus.MockSpaceStatus
 	spaces       map[string]spacestatus.StatusEntry
-	removeHook   func(txCtx mongo.SessionContext, spaceId string) error
-	ownerHook    func(txCtx mongo.SessionContext, spaceId, newOwnerId string) error
+	removeHook      func(txCtx mongo.SessionContext, spaceId string) error
+	ownerHook       func(txCtx mongo.SessionContext, spaceId, newOwnerId string) error
+	afterStatusMany func()
 }
 
 func (fx *fixture) setSpace(spaceId, owner string, spType spacestatus.SpaceType, status int) {
@@ -366,6 +371,79 @@ func (fx *fixture) setSpace(spaceId, owner string, spType spacestatus.SpaceType,
 
 func (fx *fixture) finish(t *testing.T) {
 	require.NoError(t, fx.a.Close(ctx))
+}
+
+func TestFileUsage_ConcurrentDeleteAndOwnerChangeReconciliation(t *testing.T) {
+	fx := newFixture(t)
+	defer fx.finish(t)
+
+	fx.nodeConf.EXPECT().FileV2NodeIds(gomock.Any()).Return([]string{"node1"}).AnyTimes()
+	fx.accountLimit.EXPECT().GetLimits(gomock.Any(), gomock.Any()).
+		Return(accountlimit.Limits{FileStorageBytes: 10000}, nil).AnyTimes()
+
+	// 1. Unregistered space falls back to per-member slice, then self-heals once registered as non-1:1.
+	require.NoError(t, fx.Report(ctx, "node1", []*coordinatorproto.FileUsageRow{
+		{SpaceId: "unreg.sp", Identity: "bob", DurableBytes: 300, DurableFilesCount: 1},
+	}))
+	unregLim, err := fx.GetLimits(ctx, "unreg.sp", "bob")
+	require.NoError(t, err)
+	assert.Equal(t, uint64(300), unregLim.AccountTotalUsageBytes)
+	assert.Equal(t, uint64(300), unregLim.SpaceUsageBytes)
+
+	// Once registered as a shared space owned by alice, the next report moves usage to alice and cleans bob's legacy row.
+	fx.setSpace("unreg.sp", "alice", spacestatus.SpaceTypeRegular, spacestatus.SpaceStatusCreated)
+	require.NoError(t, fx.Report(ctx, "node1", []*coordinatorproto.FileUsageRow{
+		{SpaceId: "unreg.sp", Identity: "alice", DurableBytes: 300, DurableFilesCount: 1},
+	}))
+	bobAfterHeal, err := fx.GetLimits(ctx, "", "bob")
+	require.NoError(t, err)
+	assert.Zero(t, bobAfterHeal.AccountTotalUsageBytes, "legacy unregistered per-member row must be cleaned")
+	aliceAfterHeal, err := fx.GetLimits(ctx, "unreg.sp", "alice")
+	require.NoError(t, err)
+	assert.Equal(t, uint64(300), aliceAfterHeal.AccountTotalUsageBytes)
+
+	// 2. SpaceStatusDeletionPending is still counted until SpaceStatusDeleted.
+	fx.setSpace("pending.sp", "alice", spacestatus.SpaceTypeRegular, spacestatus.SpaceStatusDeletionPending)
+	require.NoError(t, fx.Report(ctx, "node1", []*coordinatorproto.FileUsageRow{
+		{SpaceId: "pending.sp", Identity: "alice", DurableBytes: 400, DurableFilesCount: 2},
+	}))
+	alicePending, err := fx.GetLimits(ctx, "pending.sp", "alice")
+	require.NoError(t, err)
+	assert.Equal(t, uint64(700), alicePending.AccountTotalUsageBytes)
+	assert.Equal(t, uint64(400), alicePending.SpaceUsageBytes)
+
+	// 3. Race: space transitions to SpaceStatusDeleted AFTER initial StatusMany read and BEFORE BulkWrite.
+	fx.afterStatusMany = func() {
+		fx.setSpace("pending.sp", "alice", spacestatus.SpaceTypeRegular, spacestatus.SpaceStatusDeleted)
+		_ = fx.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
+			return fx.removeHook(txCtx, "pending.sp")
+		})
+	}
+	require.NoError(t, fx.Report(ctx, "node1", []*coordinatorproto.FileUsageRow{
+		{SpaceId: "pending.sp", Identity: "alice", DurableBytes: 400, DurableFilesCount: 2},
+	}))
+	aliceAfterDelRace, err := fx.GetLimits(ctx, "pending.sp", "alice")
+	require.NoError(t, err)
+	assert.Equal(t, uint64(300), aliceAfterDelRace.AccountTotalUsageBytes, "post-write reconciliation must purge concurrently deleted space")
+	assert.Zero(t, aliceAfterDelRace.SpaceUsageBytes)
+
+	// 4. Race: ChangeOwner commits AFTER initial StatusMany read and BEFORE BulkWrite.
+	fx.afterStatusMany = func() {
+		fx.setSpace("unreg.sp", "carol", spacestatus.SpaceTypeRegular, spacestatus.SpaceStatusCreated)
+		_ = fx.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
+			return fx.ownerHook(txCtx, "unreg.sp", "carol")
+		})
+	}
+	require.NoError(t, fx.Report(ctx, "node1", []*coordinatorproto.FileUsageRow{
+		{SpaceId: "unreg.sp", Identity: "alice", DurableBytes: 500, DurableFilesCount: 2},
+	}))
+	aliceAfterOwnerRace, err := fx.GetLimits(ctx, "", "alice")
+	require.NoError(t, err)
+	assert.Zero(t, aliceAfterOwnerRace.AccountTotalUsageBytes, "old owner must not be re-charged by racing Report")
+	carolAfterOwnerRace, err := fx.GetLimits(ctx, "unreg.sp", "carol")
+	require.NoError(t, err)
+	assert.Equal(t, uint64(500), carolAfterOwnerRace.AccountTotalUsageBytes, "new owner receives racing Report usage")
+	assert.Equal(t, uint64(500), carolAfterOwnerRace.SpaceUsageBytes)
 }
 
 type testConfig struct{}
