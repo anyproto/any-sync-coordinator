@@ -11,6 +11,7 @@ import (
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
+	"github.com/anyproto/any-sync/commonspace/object/acl/aclrecordproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
@@ -365,9 +366,15 @@ func (c *coordinator) AclAddRecord(ctx context.Context, spaceId string, payload 
 	if err != nil {
 		return
 	}
-	if ownerPubKey.Account() != statusEntry.Identity {
-		log.InfoCtx(ctx, "owner change detected", zap.String("spaceId", spaceId), zap.String("newOwner", ownerPubKey.Account()), zap.String("oldOwner", statusEntry.Identity))
-		if err = c.spaceStatus.ChangeOwner(ctx, spaceId, ownerPubKey.Account()); err != nil {
+	newOwnerAccount := ownerPubKey.Account()
+	if newOwnerAccount == statusEntry.Identity {
+		if parsedOwner, ok := newOwnerFromRawRecord(rec); ok {
+			newOwnerAccount = parsedOwner
+		}
+	}
+	if newOwnerAccount != statusEntry.Identity {
+		log.InfoCtx(ctx, "owner change detected", zap.String("spaceId", spaceId), zap.String("newOwner", newOwnerAccount), zap.String("oldOwner", statusEntry.Identity))
+		if err = c.spaceStatus.ChangeOwner(ctx, spaceId, newOwnerAccount); err != nil {
 			return
 		}
 		if _, err = c.deletionLog.AddOwnershipChange(ctx, spaceId, statusEntry.Identity, rawRecordWithId.Id); err != nil {
@@ -376,6 +383,34 @@ func (c *coordinator) AclAddRecord(ctx context.Context, spaceId string, payload 
 	}
 
 	return rawRecordWithId, nil
+}
+
+// newOwnerFromRawRecord extracts the new owner account directly from a
+// consensus-accepted AclOwnershipChange payload so ownership transfers are
+// never missed even if LogWatch lags behind AclAddRecord.
+func newOwnerFromRawRecord(rawRec *consensusproto.RawRecord) (string, bool) {
+	if rawRec == nil || len(rawRec.Payload) == 0 {
+		return "", false
+	}
+	var rec consensusproto.Record
+	if err := rec.UnmarshalVT(rawRec.Payload); err != nil || len(rec.Data) == 0 {
+		return "", false
+	}
+	var aclData aclrecordproto.AclData
+	if err := aclData.UnmarshalVT(rec.Data); err != nil {
+		return "", false
+	}
+	ks := crypto.NewKeyStorage()
+	var owner string
+	for _, ch := range aclData.GetAclContent() {
+		if oc := ch.GetOwnershipChange(); oc != nil && len(oc.NewOwnerIdentity) > 0 {
+			pk, err := ks.PubKeyFromProto(oc.NewOwnerIdentity)
+			if err == nil {
+				owner = pk.Account()
+			}
+		}
+	}
+	return owner, owner != ""
 }
 
 func (c *coordinator) AclGetRecords(ctx context.Context, spaceId, aclHead string) (result []*consensusproto.RawRecordWithId, err error) {
