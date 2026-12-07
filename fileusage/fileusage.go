@@ -180,15 +180,22 @@ func (f *fileUsage) Report(ctx context.Context, nodeId string, rows []*coordinat
 		files uint64
 	}
 	var (
-		ownerOrder []string
-		ownerRows  = make(map[string]*ownerAgg)
-		memberKeys []sliceKey
+		deletedOrder []string
+		deletedSet   = make(map[string]struct{})
+		ownerOrder   []string
+		ownerRows    = make(map[string]*ownerAgg)
+		memberKeys   []sliceKey
 	)
 	for _, k := range dedupOrder {
 		v := deduped[k]
 		st, hasStatus := statuses[k.spaceId]
 		if hasStatus && st.Status == spacestatus.SpaceStatusDeleted {
-			// never resurrect usage docs for an already-deleted space
+			// Never resurrect usage docs for a deleted space, and self-repair
+			// any stray doc left behind if a prior post-write reconcile failed.
+			if _, seen := deletedSet[k.spaceId]; !seen {
+				deletedSet[k.spaceId] = struct{}{}
+				deletedOrder = append(deletedOrder, k.spaceId)
+			}
 			continue
 		}
 		if hasStatus && st.Type != spacestatus.SpaceTypeOneToOne {
@@ -219,7 +226,11 @@ func (f *fileUsage) Report(ctx context.Context, nodeId string, rows []*coordinat
 	}
 
 	now := time.Now()
-	models := make([]mongo.WriteModel, 0, len(ownerOrder)*3+len(memberKeys)*2)
+	models := make([]mongo.WriteModel, 0, len(deletedOrder)+len(ownerOrder)*3+len(memberKeys)*2)
+	for _, spaceId := range deletedOrder {
+		models = append(models,
+			mongo.NewDeleteManyModel().SetFilter(bson.M{"spaceId": spaceId}))
+	}
 	for _, spaceId := range ownerOrder {
 		agg := ownerRows[spaceId]
 		entry := nodeReport{
@@ -231,6 +242,8 @@ func (f *fileUsage) Report(ctx context.Context, nodeId string, rows []*coordinat
 		models = append(models,
 			// Self-healing migration: drop any legacy spaceId/uploader docs
 			// once a space-keyed owner doc is written.
+			// TODO: remove this DeleteMany once all pre-upgrade filenode2 nodes
+			// are rolled out and legacy spaceId/uploader docs have migrated.
 			mongo.NewDeleteManyModel().
 				SetFilter(bson.M{"spaceId": spaceId, "_id": bson.M{"$ne": spaceId}}),
 			mongo.NewUpdateOneModel().
@@ -279,7 +292,9 @@ func (f *fileUsage) Report(ctx context.Context, nodeId string, rows []*coordinat
 	// deletion or ownership transfer that committed between step 2 and BulkWrite
 	// could otherwise be overwritten by the upsert above. Re-checking StatusMany
 	// after BulkWrite finishes closes both races (zero writes in steady state):
-	// - SpaceStatusDeleted is terminal, so DeleteMany removes any resurrected doc;
+	// - If the space is currently SpaceStatusDeleted, DeleteMany removes any doc
+	//   written before removeSpaceTx (if SpaceSign(force=true) later revives the
+	//   space, subsequent reports populate fresh usage);
 	// - Ownership changes use a CAS filter {"_id": spaceId, "identity": agg.owner}
 	//   so a subsequent transfer (alice -> bob -> carol) is never clobbered back.
 	writtenSpaces := make([]string, 0, len(ownerOrder)+len(memberKeys))
@@ -293,6 +308,9 @@ func (f *fileUsage) Report(ctx context.Context, nodeId string, rows []*coordinat
 			writtenSet[k.spaceId] = struct{}{}
 			writtenSpaces = append(writtenSpaces, k.spaceId)
 		}
+	}
+	if len(writtenSpaces) == 0 {
+		return nil
 	}
 	afterStatuses, err := f.spaceStatus.StatusMany(ctx, writtenSpaces)
 	if err != nil {

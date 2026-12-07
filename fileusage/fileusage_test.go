@@ -444,6 +444,31 @@ func TestFileUsage_ConcurrentDeleteAndOwnerChangeReconciliation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, uint64(500), carolAfterOwnerRace.AccountTotalUsageBytes, "new owner receives racing Report usage")
 	assert.Equal(t, uint64(500), carolAfterOwnerRace.SpaceUsageBytes)
+
+	// 5. Self-repair: if a stray doc survived in fileUsage for a SpaceStatusDeleted space
+	// (e.g. a previous post-write reconcile failed), a subsequent Report purges it in step 2.
+	_, err = fx.FileUsage.(*fileUsage).coll.InsertOne(ctx, usageDoc{
+		Id:       "pending.sp",
+		SpaceId:  "pending.sp",
+		Identity: "alice",
+		PerNode: []nodeReport{{
+			NodeId:    "node1",
+			Bytes:     400,
+			Files:     2,
+			UpdatedAt: time.Now(),
+		}},
+	})
+	require.NoError(t, err)
+	aliceWithStray, err := fx.GetLimits(ctx, "", "alice")
+	require.NoError(t, err)
+	assert.Equal(t, uint64(400), aliceWithStray.AccountTotalUsageBytes)
+
+	require.NoError(t, fx.Report(ctx, "node1", []*coordinatorproto.FileUsageRow{
+		{SpaceId: "pending.sp", Identity: "alice", DurableBytes: 400, DurableFilesCount: 2},
+	}))
+	aliceAfterRepair, err := fx.GetLimits(ctx, "", "alice")
+	require.NoError(t, err)
+	assert.Zero(t, aliceAfterRepair.AccountTotalUsageBytes, "step-2 DeleteMany must purge stray docs for SpaceStatusDeleted spaces")
 }
 
 type testConfig struct{}
