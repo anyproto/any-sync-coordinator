@@ -186,6 +186,18 @@ func (mr *MockSpaceStatusMockRecorder) NewStatus(ctx, spaceId, identity, spaceTy
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NewStatus", reflect.TypeOf((*MockSpaceStatus)(nil).NewStatus), ctx, spaceId, identity, spaceType, headerType, force)
 }
 
+// RegisterOwnerChangeHook mocks base method.
+func (m *MockSpaceStatus) RegisterOwnerChangeHook(fn func(mongo.SessionContext, string, string) error) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "RegisterOwnerChangeHook", fn)
+}
+
+// RegisterOwnerChangeHook indicates an expected call of RegisterOwnerChangeHook.
+func (mr *MockSpaceStatusMockRecorder) RegisterOwnerChangeHook(fn any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RegisterOwnerChangeHook", reflect.TypeOf((*MockSpaceStatus)(nil).RegisterOwnerChangeHook), fn)
+}
+
 // RegisterSpaceRemoveHook mocks base method.
 func (m *MockSpaceStatus) RegisterSpaceRemoveHook(fn func(mongo.SessionContext, string) error) {
 	m.ctrl.T.Helper()
@@ -240,4 +252,19 @@ func (m *MockSpaceStatus) Status(ctx context.Context, spaceId string) (spacestat
 func (mr *MockSpaceStatusMockRecorder) Status(ctx, spaceId any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Status", reflect.TypeOf((*MockSpaceStatus)(nil).Status), ctx, spaceId)
+}
+
+// StatusMany mocks base method.
+func (m *MockSpaceStatus) StatusMany(ctx context.Context, spaceIds []string) (map[string]spacestatus.StatusEntry, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "StatusMany", ctx, spaceIds)
+	ret0, _ := ret[0].(map[string]spacestatus.StatusEntry)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// StatusMany indicates an expected call of StatusMany.
+func (mr *MockSpaceStatusMockRecorder) StatusMany(ctx, spaceIds any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StatusMany", reflect.TypeOf((*MockSpaceStatus)(nil).StatusMany), ctx, spaceIds)
 }

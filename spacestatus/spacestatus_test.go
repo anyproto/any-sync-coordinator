@@ -852,7 +852,16 @@ func TestSpaceStatus_ChangeOwner(t *testing.T) {
 	var (
 		spaceId   = "space.id.shareable"
 		spaceType = SpaceTypeRegular
+		hookSpace string
+		hookOwner string
+		hookCalls int
 	)
+	fx.RegisterOwnerChangeHook(func(_ mongo.SessionContext, spId, newOwnerId string) error {
+		hookCalls++
+		hookSpace = spId
+		hookOwner = newOwnerId
+		return nil
+	})
 
 	_, identity, err := crypto.GenerateRandomEd25519KeyPair()
 	require.NoError(t, err)
@@ -868,6 +877,25 @@ func TestSpaceStatus_ChangeOwner(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, newIdentity.Account(), status.Identity)
+	assert.Equal(t, 1, hookCalls)
+	assert.Equal(t, spaceId, hookSpace)
+	assert.Equal(t, newIdentity.Account(), hookOwner)
+
+	// 1:1 spaces never change owner or fire ownerChangeHooks
+	oneToOneId := "space.id.onetoone"
+	require.NoError(t, fx.NewStatus(ctx, oneToOneId, identity, SpaceTypeOneToOne, "any.onetoone", false))
+	require.NoError(t, fx.ChangeOwner(ctx, oneToOneId, newIdentity.Account()))
+	otStatus, err := fx.Status(ctx, oneToOneId)
+	require.NoError(t, err)
+	assert.Equal(t, identity.Account(), otStatus.Identity)
+	assert.Equal(t, 1, hookCalls)
+
+	// StatusMany batch lookup
+	many, err := fx.StatusMany(ctx, []string{spaceId, oneToOneId, "missing.space"})
+	require.NoError(t, err)
+	assert.Len(t, many, 2)
+	assert.Equal(t, newIdentity.Account(), many[spaceId].Identity)
+	assert.Equal(t, SpaceTypeOneToOne, many[oneToOneId].Type)
 }
 
 type fixture struct {
