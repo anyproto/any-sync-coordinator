@@ -86,8 +86,7 @@ type coordinator struct {
 
 func (c *coordinator) Init(a *app.App) (err error) {
 	c.nodeConf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
-	delDays := a.MustComponent(config.CName).(*config.Config).SpaceStatus.DeletionPeriodDays
-	c.deletionPeriod = time.Duration(delDays*24) * time.Hour
+	c.deletionPeriod = a.MustComponent(config.CName).(*config.Config).SpaceStatus.GetDeletionPeriod()
 	c.drpcHandler = &rpcHandler{c: c}
 	c.account = a.MustComponent(accountservice.CName).(accountservice.Service).Account()
 	c.spaceStatus = a.MustComponent(spacestatus.CName).(spacestatus.SpaceStatus)
