@@ -94,6 +94,7 @@ type SpaceStatus interface {
 	AccountDelete(ctx context.Context, payload AccountDeletion) (toBeDeleted int64, err error)
 	AccountRevertDeletion(ctx context.Context, payload AccountInfo) (err error)
 	Status(ctx context.Context, spaceId string) (entry StatusEntry, err error)
+	StatusMany(ctx context.Context, spaceIds []string) (entries map[string]StatusEntry, err error)
 
 	MakeShareable(ctx context.Context, spaceId string, spaceType SpaceType, limit uint32) (err error)
 	MakeUnshareable(ctx context.Context, spaceId string) (err error)
@@ -102,6 +103,9 @@ type SpaceStatus interface {
 	// that records a space's final deletion (StatusRemove) in the deletion log.
 	// Call during component Init only.
 	RegisterSpaceRemoveHook(fn func(txCtx mongo.SessionContext, spaceId string) error)
+	// RegisterOwnerChangeHook registers fn to run inside the same transaction
+	// that updates a non-1:1 space's owner (ChangeOwner). Call during Init only.
+	RegisterOwnerChangeHook(fn func(txCtx mongo.SessionContext, spaceId, newOwnerId string) error)
 
 	app.ComponentRunnable
 }
@@ -119,10 +123,15 @@ type spaceStatus struct {
 	deletionLog      deletionlog.DeletionLog
 	deletionPeriod   time.Duration
 	spaceRemoveHooks []func(txCtx mongo.SessionContext, spaceId string) error
+	ownerChangeHooks []func(txCtx mongo.SessionContext, spaceId, newOwnerId string) error
 }
 
 func (s *spaceStatus) RegisterSpaceRemoveHook(fn func(txCtx mongo.SessionContext, spaceId string) error) {
 	s.spaceRemoveHooks = append(s.spaceRemoveHooks, fn)
+}
+
+func (s *spaceStatus) RegisterOwnerChangeHook(fn func(txCtx mongo.SessionContext, spaceId, newOwnerId string) error) {
+	s.ownerChangeHooks = append(s.ownerChangeHooks, fn)
 }
 
 type findStatusQuery struct {
@@ -453,6 +462,31 @@ func (s *spaceStatus) Status(ctx context.Context, spaceId string) (entry StatusE
 	return
 }
 
+func (s *spaceStatus) StatusMany(ctx context.Context, spaceIds []string) (entries map[string]StatusEntry, err error) {
+	entries = make(map[string]StatusEntry, len(spaceIds))
+	if len(spaceIds) == 0 {
+		return entries, nil
+	}
+	cur, err := s.spaces.Find(ctx, bson.M{"_id": bson.M{"$in": spaceIds}})
+	if err != nil {
+		return nil, unexpectedOrTransient(err)
+	}
+	defer func() {
+		_ = cur.Close(ctx)
+	}()
+	for cur.Next(ctx) {
+		var entry StatusEntry
+		if err = cur.Decode(&entry); err != nil {
+			return nil, unexpectedOrTransient(err)
+		}
+		entries[entry.SpaceId] = entry
+	}
+	if err = cur.Err(); err != nil {
+		return nil, unexpectedOrTransient(err)
+	}
+	return entries, nil
+}
+
 func (s *spaceStatus) accountStatusFindTx(txCtx mongo.SessionContext, identity string, status int) (found bool, err error) {
 	return s.existsTx(txCtx, newTechAccountQuery(identity, status))
 }
@@ -639,10 +673,26 @@ func (s *spaceStatus) checkLimitTx(txCtx mongo.SessionContext, identity crypto.P
 }
 
 func (s *spaceStatus) ChangeOwner(ctx context.Context, spaceId, ownerId string) (err error) {
-	_, err = s.spaces.UpdateOne(ctx, bson.D{{"_id", spaceId}}, bson.D{{"$set", bson.D{
-		{"identity", ownerId},
-	}}})
-	return
+	return s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
+		res, err := s.spaces.UpdateOne(txCtx, bson.M{
+			"_id":  spaceId,
+			"type": bson.M{"$ne": SpaceTypeOneToOne},
+		}, bson.D{{"$set", bson.D{
+			{"identity", ownerId},
+		}}})
+		if err != nil {
+			return unexpectedOrTransient(err)
+		}
+		if res.MatchedCount == 0 {
+			return nil
+		}
+		for _, hook := range s.ownerChangeHooks {
+			if err = hook(txCtx, spaceId, ownerId); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *spaceStatus) Init(a *app.App) (err error) {
