@@ -58,6 +58,55 @@ func TestRpcHandler_SpaceStatusCheckMany(t *testing.T) {
 		assert.Equal(t, resp.Payloads[0].GetLimits().WriteMembers, aLimits.SpaceMembersWrite)
 		assert.Nil(t, resp.Payloads[1].GetLimits())
 	})
+	t.Run("unknown last id", func(t *testing.T) {
+		fx := newFixture(t)
+		defer fx.finish(t)
+
+		fx.accountLimit.EXPECT().GetLimits(ctx, pubKey.Account()).Return(accountlimit.Limits{}, nil)
+		fx.spaceStatus.EXPECT().Status(ctx, "space1").Return(spacestatus.StatusEntry{
+			SpaceId:  "space1",
+			Identity: pubKey.Account(),
+		}, nil)
+		fx.spaceStatus.EXPECT().Status(ctx, "unknown").Return(spacestatus.StatusEntry{}, coordinatorproto.ErrSpaceNotExists)
+
+		resp, err := fx.drpcHandler.SpaceStatusCheckMany(ctx, &coordinatorproto.SpaceStatusCheckManyRequest{
+			SpaceIds: []string{"space1", "unknown"},
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Payloads, 2)
+		assert.Equal(t, coordinatorproto.SpaceStatus_SpaceStatusCreated, resp.Payloads[0].Status)
+		assert.Equal(t, coordinatorproto.SpaceStatus_SpaceStatusNotExists, resp.Payloads[1].Status)
+	})
+	t.Run("deletion date", func(t *testing.T) {
+		fx := newFixture(t)
+		defer fx.finish(t)
+		fx.coordinator.deletionPeriod = 30 * 24 * time.Hour
+
+		requested := time.Now().Add(-time.Hour).Unix()
+		stored := time.Now().Add(24 * time.Hour).Unix()
+		fx.accountLimit.EXPECT().GetLimits(ctx, pubKey.Account()).Return(accountlimit.Limits{}, nil)
+		fx.spaceStatus.EXPECT().Status(ctx, "stored").Return(spacestatus.StatusEntry{
+			SpaceId:              "stored",
+			Identity:             pubKey.Account(),
+			Status:               spacestatus.SpaceStatusDeletionPending,
+			DeletionTimestamp:    requested,
+			ToBeDeletedTimestamp: stored,
+		}, nil)
+		fx.spaceStatus.EXPECT().Status(ctx, "legacy").Return(spacestatus.StatusEntry{
+			SpaceId:           "legacy",
+			Identity:          pubKey.Account(),
+			Status:            spacestatus.SpaceStatusDeletionPending,
+			DeletionTimestamp: requested,
+		}, nil)
+
+		resp, err := fx.drpcHandler.SpaceStatusCheckMany(ctx, &coordinatorproto.SpaceStatusCheckManyRequest{
+			SpaceIds: []string{"stored", "legacy"},
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Payloads, 2)
+		assert.Equal(t, stored, resp.Payloads[0].DeletionTimestamp)
+		assert.Equal(t, time.Unix(requested, 0).Add(fx.coordinator.deletionPeriod).Unix(), resp.Payloads[1].DeletionTimestamp)
+	})
 }
 
 func TestRpcHandler_EventLog(t *testing.T) {

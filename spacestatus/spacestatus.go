@@ -198,7 +198,11 @@ func (s *spaceStatus) AccountDelete(ctx context.Context, payload AccountDeletion
 	)
 	err = s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
 		// Find tech space with SpaceStatusCreated status for the given identity
-		if !s.accountStatusFindTx(txCtx, identity, SpaceStatusCreated) {
+		live, err := s.accountStatusFindTx(txCtx, identity, SpaceStatusCreated)
+		if err != nil {
+			return err
+		}
+		if !live {
 			return coordinatorproto.ErrAccountIsDeleted
 		}
 		status := SpaceStatusCreated
@@ -247,7 +251,11 @@ func (s *spaceStatus) AccountRevertDeletion(ctx context.Context, payload Account
 		identity = payload.Identity.Account()
 	}
 	return s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
-		if !s.accountStatusFindTx(txCtx, identity, SpaceStatusDeletionPending) {
+		pending, err := s.accountStatusFindTx(txCtx, identity, SpaceStatusDeletionPending)
+		if err != nil {
+			return err
+		}
+		if !pending {
 			return coordinatorproto.ErrUnexpected
 		}
 		status := SpaceStatusDeletionPending
@@ -479,12 +487,44 @@ func (s *spaceStatus) StatusMany(ctx context.Context, spaceIds []string) (entrie
 	return entries, nil
 }
 
-func (s *spaceStatus) accountStatusFindTx(txCtx mongo.SessionContext, identity string, status int) (found bool) {
-	err := s.spaces.FindOne(txCtx, newTechAccountQuery(identity, status)).Err()
-	if err == nil {
-		return true
+func (s *spaceStatus) accountStatusFindTx(txCtx mongo.SessionContext, identity string, status int) (found bool, err error) {
+	return s.existsTx(txCtx, newTechAccountQuery(identity, status))
+}
+
+// accountDeletedTx reports a deleted account: a tech space, or a legacy
+// untyped space deleted with its account, is deleted and no tech-like
+// space is live.
+func (s *spaceStatus) accountDeletedTx(txCtx mongo.SessionContext, identity string) (bool, error) {
+	deleted, err := s.existsTx(txCtx, bson.M{
+		"identity": identity,
+		"status":   SpaceStatusDeleted,
+		"$or": []bson.M{
+			{"type": SpaceTypeTech},
+			{"type": bson.M{"$exists": false}, "deletionPayloadType": coordinatorproto.DeletionPayloadType_Account},
+		},
+	})
+	if err != nil || !deleted {
+		return false, err
 	}
-	return false
+	live, err := s.accountStatusFindTx(txCtx, identity, SpaceStatusCreated)
+	if err != nil {
+		return false, err
+	}
+	return !live, nil
+}
+
+func (s *spaceStatus) existsTx(txCtx mongo.SessionContext, filter any) (bool, error) {
+	err := s.spaces.FindOne(txCtx, filter).Err()
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	if !db.IsTransientTransactionError(err) {
+		log.Info("unexpected error received", zap.Error(err))
+	}
+	return false, unexpectedOrTransient(err)
 }
 
 func (s *spaceStatus) getSpaceTypeTx(txCtx mongo.SessionContext, spaceId string) (spaceType SpaceType, err error) {
@@ -500,7 +540,11 @@ func (s *spaceStatus) getSpaceTypeTx(txCtx mongo.SessionContext, spaceId string)
 
 func (s *spaceStatus) NewStatus(ctx context.Context, spaceId string, identity crypto.PubKey, spaceType SpaceType, headerType string, force bool) error {
 	return s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
-		if s.accountStatusFindTx(txCtx, identity.Account(), SpaceStatusDeletionPending) {
+		pending, err := s.accountStatusFindTx(txCtx, identity.Account(), SpaceStatusDeletionPending)
+		if err != nil {
+			return err
+		}
+		if pending {
 			return coordinatorproto.ErrAccountIsDeleted
 		}
 		entry, err := s.Status(txCtx, spaceId)
@@ -511,6 +555,17 @@ func (s *spaceStatus) NewStatus(ctx context.Context, spaceId string, identity cr
 		if entry.Status == SpaceStatusCreated && !notFound {
 			// save back compatibility
 			return nil
+		}
+		if notFound || force {
+			// a deleted account registers and revives nothing; an identity
+			// that still has a live tech space keeps registering
+			deleted, err := s.accountDeletedTx(txCtx, identity.Account())
+			if err != nil {
+				return err
+			}
+			if deleted {
+				return coordinatorproto.ErrAccountIsDeleted
+			}
 		}
 		var inserted bool
 		if notFound {
@@ -528,11 +583,13 @@ func (s *spaceStatus) NewStatus(ctx context.Context, spaceId string, identity cr
 		}
 		if !inserted {
 			if force {
-				_, err = s.setStatusTx(txCtx, StatusChange{
+				if _, err = s.setStatusTx(txCtx, StatusChange{
 					Identity: identity,
 					Status:   SpaceStatusCreated,
 					SpaceId:  spaceId,
-				}, entry.Status)
+				}, entry.Status); err != nil {
+					return err
+				}
 			} else {
 				return coordinatorproto.ErrSpaceIsDeleted
 			}
@@ -549,6 +606,10 @@ func (s *spaceStatus) MakeShareable(ctx context.Context, spaceId string, spaceTy
 		entry, err := s.Status(txCtx, spaceId)
 		if err != nil {
 			return err
+		}
+		// a space in deletion, alone or with its account, stays as it is
+		if entry.Status != SpaceStatusCreated {
+			return coordinatorproto.ErrSpaceIsDeleted
 		}
 		// already shareable
 		if entry.IsShareable {
