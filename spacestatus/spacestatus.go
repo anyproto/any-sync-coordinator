@@ -700,7 +700,7 @@ func (s *spaceStatus) Init(a *app.App) (err error) {
 	s.spaces = s.db.Db().Collection(collName)
 	s.verifier = getChangeVerifier()
 	s.conf = a.MustComponent("config").(configProvider).GetSpaceStatus()
-	s.deletionPeriod = time.Duration(s.conf.DeletionPeriodDays*24) * time.Hour
+	s.deletionPeriod = s.conf.GetDeletionPeriod()
 	s.deleter = getSpaceDeleter(s.conf.RunSeconds, s.deletionPeriod)
 	s.deletionLog = app.MustComponent[deletionlog.DeletionLog](a)
 	return
