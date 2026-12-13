@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"github.com/anyproto/any-sync-coordinator/deletionlog"
 )
@@ -300,20 +301,43 @@ func TestSpaceStatus_NewChildStatus(t *testing.T) {
 	})
 }
 
-func TestSpaceStatus_ParentIndex(t *testing.T) {
+// The sign of a child finds the organizations of the owner and counts their children in the indexes,
+// with no document read.
+func TestSpaceStatus_ChildCountIndexes(t *testing.T) {
+	const parentId = "parent.id"
 	fx := newChildFixture(t)
-	cur, err := fx.SpaceStatus.(*spaceStatus).spaces.Indexes().List(ctx)
-	require.NoError(t, err)
-	var indexes []bson.M
-	require.NoError(t, cur.All(ctx, &indexes))
-	var found bool
-	for _, index := range indexes {
-		if keys, ok := index["key"].(bson.M); ok && len(keys) == 1 && keys["parentSpaceId"] != nil {
-			found = true
-			assert.Equal(t, true, index["sparse"])
-		}
+	owner, creator := newIdentity(t), newIdentity(t)
+	fx.newParent(t, parentId, owner)
+	require.NoError(t, fx.newChild("child.1", creator, parentId))
+
+	// the profiler records the queries of the next sign
+	database := fx.SpaceStatus.(*spaceStatus).spaces.Database()
+	profile := func(level int) error {
+		return database.RunCommand(ctx, bson.D{{Key: "profile", Value: level}}).Err()
 	}
-	assert.True(t, found, "no index on parentSpaceId: %v", indexes)
+	require.NoError(t, profile(2))
+	t.Cleanup(func() { _ = profile(0) })
+	require.NoError(t, fx.newChild("child.2", creator, parentId))
+	require.NoError(t, profile(0))
+
+	for name, field := range map[string]string{
+		"the organizations of the owner":    "command.filter.headerType",
+		"the children of the organizations": "command.pipeline.0.$match.parentSpaceId",
+	} {
+		var query struct {
+			Plan string `bson:"planSummary"`
+			Docs int64  `bson:"docsExamined"`
+			Keys int64  `bson:"keysExamined"`
+		}
+		err := database.Collection("system.profile").FindOne(ctx, bson.M{
+			"ns":  database.Name() + "." + collName,
+			field: bson.M{"$exists": true},
+		}, options.FindOne().SetSort(bson.D{{Key: "ts", Value: -1}})).Decode(&query)
+		require.NoError(t, err, name)
+		assert.NotContains(t, query.Plan, "COLLSCAN", name)
+		assert.Zero(t, query.Docs, name)
+		assert.NotZero(t, query.Keys, name)
+	}
 }
 
 func TestSpaceStatus_ChildSpacesLimit(t *testing.T) {

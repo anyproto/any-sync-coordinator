@@ -648,9 +648,14 @@ func (s *spaceStatus) checkNoChildrenTx(txCtx mongo.SessionContext, spaceId stri
 // another account: the child would be left without a parent. The children the account owns itself are
 // deleted with it.
 func (s *spaceStatus) checkNoChildrenOfOthersTx(txCtx mongo.SessionContext, identity string, owned []StatusEntry) error {
-	parentIds := make([]string, 0, len(owned))
+	var parentIds []string
 	for _, space := range owned {
-		parentIds = append(parentIds, space.SpaceId)
+		if canParent(space.Type, space.HeaderType) {
+			parentIds = append(parentIds, space.SpaceId)
+		}
+	}
+	if len(parentIds) == 0 {
+		return nil
 	}
 	count, err := s.spaces.CountDocuments(txCtx, bson.M{
 		"parentSpaceId": bson.M{"$in": parentIds},
@@ -961,10 +966,14 @@ func (s *spaceStatus) Name() (name string) {
 func (s *spaceStatus) Run(ctx context.Context) (err error) {
 	_ = s.spaces.Database().CreateCollection(ctx, collName)
 	_ = s.spaces.Database().CreateCollection(ctx, childLocksCollName)
-	// serves the children of a parent; top-level spaces have no such field and stay out of it
-	if _, err = s.spaces.Indexes().CreateOne(ctx, mongo.IndexModel{
-		Keys:    bson.D{{Key: "parentSpaceId", Value: 1}},
-		Options: options.Index().SetSparse(true),
+	if _, err = s.spaces.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		// serves the organizations of an owner
+		{Keys: bson.D{{Key: "identity", Value: 1}, {Key: "type", Value: 1}, {Key: "headerType", Value: 1}, {Key: "_id", Value: 1}}},
+		// serves the children of a parent; top-level spaces have no such field and stay out of it
+		{
+			Keys:    bson.D{{Key: "parentSpaceId", Value: 1}, {Key: "status", Value: 1}},
+			Options: options.Index().SetPartialFilterExpression(bson.M{"parentSpaceId": bson.M{"$exists": true}}),
+		},
 	}); err != nil {
 		return err
 	}
