@@ -2,7 +2,9 @@ package coordinator
 
 import (
 	"context"
+	"math"
 	"testing"
+	"time"
 
 	"github.com/anyproto/any-sync/acl"
 	"github.com/anyproto/any-sync/acl/mock_acl"
@@ -206,6 +208,44 @@ func TestCoordinator_MakeSpaceUnshareable(t *testing.T) {
 
 		*/
 	})
+}
+
+func TestCoordinator_SpaceDeleteRequest(t *testing.T) {
+	const spaceId = "space.id"
+	account := newAccount(t).SignKey.GetPublic()
+	deleteCtx := accountCtx(t, account)
+	longest := math.MaxInt64 / int64(time.Minute)
+
+	// the space status is asked for nothing
+	for name, tc := range map[string]struct {
+		spaceId  string
+		duration int64
+	}{
+		"no space id":                               {"", 60},
+		"a negative deletion duration":              {spaceId, -1},
+		"a deletion duration that fits no duration": {spaceId, longest + 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newFixture(t)
+			defer fx.finish(t)
+			_, err := fx.SpaceDelete(deleteCtx, tc.spaceId, tc.duration, []byte("payload"), "payload.id")
+			require.ErrorIs(t, err, coordinatorproto.ErrUnexpected)
+		})
+	}
+	for name, duration := range map[string]int64{"no deletion duration": 0, "the longest deletion duration": longest} {
+		t.Run(name, func(t *testing.T) {
+			fx := newFixture(t)
+			defer fx.finish(t)
+			fx.spaceStatus.EXPECT().Status(deleteCtx, spaceId).Return(spacestatus.StatusEntry{SpaceId: spaceId, Identity: account.Account()}, nil)
+			fx.nodeConf.EXPECT().Configuration().Return(nodeconf.Configuration{})
+			fx.spaceStatus.EXPECT().SpaceDelete(deleteCtx, gomock.Cond(func(d spacestatus.SpaceDeletion) bool {
+				return d.SpaceId == spaceId && d.DeletionPeriod == time.Duration(duration)*time.Minute && d.DeletionPeriod >= 0
+			})).Return(int64(100), nil)
+
+			_, err := fx.SpaceDelete(deleteCtx, spaceId, duration, []byte("payload"), "payload.id")
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestCoordinator_AclAddRecord(t *testing.T) {

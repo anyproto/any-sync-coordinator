@@ -3,6 +3,7 @@ package coordinator
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"time"
 
@@ -49,6 +50,9 @@ const (
 	oldUsersFileLimit            = defaultFileLimit * 10 // 10 Gb
 	nightlyUsersFileLimit        = defaultFileLimit * 50 // 10 Gb
 )
+
+// maxDeletionDuration is the longest deletion duration of a request that fits a time.Duration
+const maxDeletionDuration = math.MaxInt64 / int64(time.Minute)
 
 const CName = "coordinator.coordinator"
 
@@ -173,6 +177,9 @@ func (c *coordinator) AccountRevertDeletion(ctx context.Context) (err error) {
 }
 
 func (c *coordinator) SpaceDelete(ctx context.Context, spaceId string, deletionDurationSecs int64, payload []byte, payloadId string) (toBeDeleted int64, err error) {
+	if spaceId == "" || deletionDurationSecs < 0 || deletionDurationSecs > maxDeletionDuration {
+		return 0, coordinatorproto.ErrUnexpected
+	}
 	accountPubKey, err := peer.CtxPubKey(ctx)
 	if err != nil {
 		return
