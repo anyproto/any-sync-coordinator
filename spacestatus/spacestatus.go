@@ -340,8 +340,11 @@ func (s *spaceStatus) SpaceDelete(ctx context.Context, payload SpaceDeletion) (t
 		tm                   = time.Now()
 		deletionTimestamp    = tm.Unix()
 		toBeDeletedTimestamp = tm.Add(payload.DeletionPeriod).Unix()
+		// final is set by the attempt of the transaction that commits: the space was deleted already
+		final bool
 	)
 	err = s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
+		final = false
 		entry, err := s.getEntryTx(txCtx, payload.SpaceId)
 		if err != nil {
 			return notFoundOrUnexpected(err)
@@ -363,6 +366,11 @@ func (s *spaceStatus) SpaceDelete(ctx context.Context, payload SpaceDeletion) (t
 			// a deletion that the owner of the child made becomes the one of the owner of the parent
 			if entry.Status == SpaceStatusDeletionPending && !entry.DeletedByParentOwner {
 				oldStatus = SpaceStatusDeletionPending
+			}
+			if entry.Status == SpaceStatusDeleted {
+				if final, err = s.markFinalDeletionTx(txCtx, payload.SpaceId); final || err != nil {
+					return err
+				}
 			}
 		}
 		change := StatusChange{
@@ -386,7 +394,22 @@ func (s *spaceStatus) SpaceDelete(ctx context.Context, payload SpaceDeletion) (t
 	if err != nil {
 		return
 	}
+	if final {
+		return 0, coordinatorproto.ErrSpaceIsDeleted
+	}
 	return toBeDeletedTimestamp, nil
+}
+
+// markFinalDeletionTx marks a space whose deletion is final as deleted by the owner of its parent, so
+// that no sign takes it back, and tells whether it found such a space.
+func (s *spaceStatus) markFinalDeletionTx(txCtx mongo.SessionContext, spaceId string) (final bool, err error) {
+	status := SpaceStatusDeleted
+	query := findStatusQuery{SpaceId: spaceId, Status: &status}
+	res, err := s.spaces.UpdateOne(txCtx, query, bson.M{"$set": bson.M{"deletedByParentOwner": true}})
+	if err != nil {
+		return false, unexpectedOrTransient(err)
+	}
+	return res.MatchedCount > 0, nil
 }
 
 func (s *spaceStatus) ChangeStatus(ctx context.Context, change StatusChange) (entry StatusEntry, err error) {
@@ -419,12 +442,23 @@ func (s *spaceStatus) ChangeStatus(ctx context.Context, change StatusChange) (en
 			log.Debug("failed to verify payload", zap.Error(err))
 			return StatusEntry{}, coordinatorproto.ErrUnexpected
 		}
+		var final bool
 		err = s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
+			final = false
+			// a deletion that is final becomes the one of the owner of the parent
+			if change.ByParentOwner {
+				if final, err = s.markFinalDeletionTx(txCtx, change.SpaceId); final || err != nil {
+					return err
+				}
+			}
 			if entry, err = s.setStatusTx(txCtx, change, SpaceStatusCreated); err != nil {
 				return err
 			}
 			return s.checkNoChildrenTx(txCtx, change.SpaceId)
 		})
+		if err == nil && final {
+			err = coordinatorproto.ErrSpaceIsDeleted
+		}
 		return
 	default:
 		return StatusEntry{}, coordinatorproto.ErrUnexpected

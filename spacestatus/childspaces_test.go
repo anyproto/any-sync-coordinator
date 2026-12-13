@@ -694,6 +694,66 @@ func TestSpaceStatus_DeleteParentAndChild(t *testing.T) {
 		require.ErrorIs(t, fx.forceChild(childId, creator, parentId), coordinatorproto.ErrSpaceIsDeleted)
 		assert.Equal(t, SpaceStatusDeleted, status(t, fx, childId))
 	})
+	t.Run("the owner of the parent deletes a child whose deletion by its owner is final", func(t *testing.T) {
+		for name, deleteChild := range map[string]func(fx *fixture) error{
+			"SpaceDelete": func(fx *fixture) error {
+				_, err := fx.SpaceDelete(ctx, deletion(childId, owner, parentId))
+				return err
+			},
+			"the status change": func(fx *fixture) error {
+				_, err := fx.ChangeStatus(ctx, StatusChange{
+					DeletionPayloadType: coordinatorproto.DeletionPayloadType_Confirm,
+					Identity:            owner,
+					Status:              SpaceStatusDeletionPending,
+					SpaceId:             childId,
+					ByParentOwner:       true,
+				})
+				return err
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				fx := newFamily(t)
+				_, err := fx.SpaceDelete(ctx, deletion(childId, creator, ""))
+				require.NoError(t, err)
+				fx.finalDelete(t, childId, SpaceStatusDeletionPending)
+				final, err := fx.Status(ctx, childId)
+				require.NoError(t, err)
+				require.False(t, final.DeletedByParentOwner)
+
+				// the child is deleted already, and the deletion is the one of the owner of the parent
+				require.ErrorIs(t, deleteChild(fx), coordinatorproto.ErrSpaceIsDeleted)
+				child, err := fx.Status(ctx, childId)
+				require.NoError(t, err)
+				assert.True(t, child.DeletedByParentOwner)
+				child.DeletedByParentOwner = false
+				assert.Equal(t, final, child)
+				require.ErrorIs(t, deleteChild(fx), coordinatorproto.ErrSpaceIsDeleted)
+
+				// its owner takes it back by no way
+				require.ErrorIs(t, fx.forceChild(childId, creator, parentId), coordinatorproto.ErrSpaceIsDeleted)
+				_, err = fx.ChangeStatus(ctx, StatusChange{Identity: creator, Status: SpaceStatusCreated, SpaceId: childId})
+				require.ErrorIs(t, err, coordinatorproto.ErrParentPermissionDenied)
+				assert.Equal(t, SpaceStatusDeleted, status(t, fx, childId))
+				// and it does not hold its parent
+				_, err = fx.SpaceDelete(ctx, deletion(parentId, owner, ""))
+				require.NoError(t, err)
+			})
+		}
+	})
+	t.Run("the owner of a child deletes a child whose deletion is final and takes it back", func(t *testing.T) {
+		fx := newFamily(t)
+		_, err := fx.SpaceDelete(ctx, deletion(childId, creator, ""))
+		require.NoError(t, err)
+		fx.finalDelete(t, childId, SpaceStatusDeletionPending)
+
+		_, err = fx.SpaceDelete(ctx, deletion(childId, creator, ""))
+		require.ErrorIs(t, err, coordinatorproto.ErrSpaceIsDeleted)
+		child, err := fx.Status(ctx, childId)
+		require.NoError(t, err)
+		assert.False(t, child.DeletedByParentOwner)
+		require.NoError(t, fx.forceChild(childId, creator, parentId))
+		assert.Equal(t, SpaceStatusCreated, status(t, fx, childId))
+	})
 	t.Run("the owner of a child takes back a deletion it made", func(t *testing.T) {
 		fx := newFamily(t)
 		_, err := fx.SpaceDelete(ctx, deletion(childId, creator, ""))

@@ -362,6 +362,50 @@ func TestChildScenario_DeletionByParentOwnerOfChildInDeletion(t *testing.T) {
 	}
 }
 
+// The Owner of the parent deletes a child whose deletion by its owner is final. The child is deleted
+// already, and its owner does not take it back.
+func TestChildScenario_DeletionByParentOwnerOfDeletedChild(t *testing.T) {
+	deleted := func(t *testing.T) (*network, org, space) {
+		n := newNetwork(t, roomyLimits)
+		o := n.newOrg()
+		child := n.mustCreateChild(o.writer, o.parent.id)
+		require.NoError(t, n.deleteSpace(o.writer, child.id))
+		n.endDeletionPeriod(child.id)
+		require.False(t, n.status(child.id).DeletedByParentOwner)
+		return n, o, child
+	}
+	stays := func(t *testing.T, n *network, owner *accountdata.AccountKeys, child space) {
+		assert.True(t, n.status(child.id).DeletedByParentOwner)
+		require.ErrorIs(t, n.sign(owner, child, true), coordinatorproto.ErrSpaceIsDeleted)
+		require.ErrorIs(t, n.revertDeletion(owner, child.id), coordinatorproto.ErrParentPermissionDenied)
+		assert.Equal(t, spacestatus.SpaceStatusDeleted, n.status(child.id).Status)
+	}
+	for name, deleteChild := range map[string]func(n *network, owner *accountdata.AccountKeys, childId string) error{
+		"SpaceDelete":                  (*network).deleteSpace,
+		"the deprecated status change": (*network).deleteByStatusChange,
+	} {
+		t.Run(name, func(t *testing.T) {
+			n, o, child := deleted(t)
+			require.ErrorIs(t, deleteChild(n, o.owner, child.id), coordinatorproto.ErrSpaceIsDeleted)
+			stays(t, n, o.writer, child)
+		})
+	}
+	t.Run("the deprecated status change of the owner of the child that owns the parent by then", func(t *testing.T) {
+		n, o, child := deleted(t)
+		require.NoError(t, n.transfer(o.parent.id, o.owner, o.writer, list.AclPermissionsAdmin))
+		require.ErrorIs(t, n.deleteByStatusChange(o.writer, child.id), coordinatorproto.ErrSpaceIsDeleted)
+		stays(t, n, o.writer, child)
+	})
+	t.Run("the owner of the child deletes it again and takes it back", func(t *testing.T) {
+		n, o, child := deleted(t)
+		require.ErrorIs(t, n.deleteSpace(o.writer, child.id), coordinatorproto.ErrSpaceIsDeleted)
+		require.ErrorIs(t, n.deleteByStatusChange(o.writer, child.id), coordinatorproto.ErrSpaceIsDeleted)
+		assert.False(t, n.status(child.id).DeletedByParentOwner)
+		require.NoError(t, n.sign(o.writer, child, true))
+		assert.Equal(t, spacestatus.SpaceStatusCreated, n.status(child.id).Status)
+	})
+}
+
 // guestEntry is one way into the guest role of a space: a record that gives the account the role
 type guestEntry struct {
 	name    string
