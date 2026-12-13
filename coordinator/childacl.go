@@ -185,9 +185,19 @@ func (r *childRecord) checkNewOwner(before, after *list.AclState) error {
 	return nil
 }
 
-// isMember tells a member of a space from the identity of a guest key and from an account without
-// permissions.
+// isMember tells a member of the parent by its role. The identity of a guest key, an account without
+// permissions and an account with a role that is not known are no members.
 func isMember(permissions list.AclPermissions) bool {
+	switch permissions {
+	case list.AclPermissionsReader, list.AclPermissionsWriter, list.AclPermissionsAdmin, list.AclPermissionsOwner:
+		return true
+	}
+	return false
+}
+
+// inChild tells an account with a role in the child, whatever the role, from the identity of a guest
+// key and from an account without permissions.
+func inChild(permissions list.AclPermissions) bool {
 	return !permissions.NoPermissions() && !permissions.IsGuest()
 }
 
@@ -198,13 +208,13 @@ func (r *childRecord) checkAdmission(before, after *list.AclState) error {
 	// an account that gets the key can end the record without a role
 	entering := slices.Clone(r.keyReceivers)
 	for _, account := range after.CurrentAccounts() {
-		if isMember(account.Permissions) {
+		if inChild(account.Permissions) {
 			entering = append(entering, account.PubKey)
 		}
 	}
 	// an account that was in the child before the record keeps its place and gets its next keys
 	entering = slices.DeleteFunc(entering, func(account crypto.PubKey) bool {
-		return isMember(before.Permissions(account))
+		return inChild(before.Permissions(account))
 	})
 	requests, err := after.JoinRecords(false)
 	if err != nil {

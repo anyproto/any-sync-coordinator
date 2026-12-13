@@ -275,6 +275,37 @@ func TestCoordinator_ChildAdmission(t *testing.T) {
 		require.ErrorIs(t, f.add(t, list.AclPermissionsReader, guest), coordinatorproto.ErrNotParentMember)
 		assert.Equal(t, list.AclPermissionsNone, f.childPermissions(t, guest))
 	})
+	t.Run("an account with a role that is not known is no member of the parent, and is one of the child", func(t *testing.T) {
+		const unknown = list.AclPermissions(99)
+		for permissions, member := range map[list.AclPermissions]bool{
+			list.AclPermissionsNone:   false,
+			list.AclPermissionsGuest:  false,
+			list.AclPermissionsReader: true,
+			list.AclPermissionsWriter: true,
+			list.AclPermissionsAdmin:  true,
+			list.AclPermissionsOwner:  true,
+			unknown:                   false,
+		} {
+			assert.Equal(t, member, isMember(permissions), permissions)
+		}
+
+		f := newFamily(t)
+		stranger := newAccount(t)
+		f.putMembers(t, testParentId, f.parentOwner, unknown, stranger)
+		require.ErrorIs(t, f.add(t, list.AclPermissionsReader, stranger), coordinatorproto.ErrNotParentMember)
+		assert.Equal(t, list.AclPermissionsNone, f.childPermissions(t, stranger))
+
+		// the acl gives the keys of the child to an account with any role, so the role is checked as others are
+		require.NoError(t, f.add(t, list.AclPermissionsReader, f.parentReader))
+		f.putRemoval(t, testParentId, f.parentOwner, f.parentReader)
+		require.NoError(t, f.remove(t, f.parentReader))
+		rec, err := f.childBuilder(t, f.childOwner).BuildPermissionChange(list.PermissionChangePayload{
+			Identity:    f.parentReader.SignKey.GetPublic(),
+			Permissions: unknown,
+		})
+		require.ErrorIs(t, f.addToChild(t, f.childOwner, rec, err), coordinatorproto.ErrNotParentMember)
+		assert.Equal(t, list.AclPermissionsNone, f.childPermissions(t, f.parentReader))
+	})
 	t.Run("a join request is taken and accepted only from a member of the parent", func(t *testing.T) {
 		f := newFamily(t)
 		invite, err := f.childBuilder(t, f.childOwner).BuildInvite()
