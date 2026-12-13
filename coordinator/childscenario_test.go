@@ -1038,6 +1038,21 @@ func TestChildScenario_Governance(t *testing.T) {
 		assert.Equal(t, list.AclPermissionsAdmin, n.permissions(child.id, o.reader))
 	})
 
+	t.Run("member limits of the owner of a child that allow no second member hold up no removal and no rotation", func(t *testing.T) {
+		n := newNetwork(t, roomyLimits)
+		o := n.newOrg()
+		child := n.mustCreateChild(o.writer, o.parent.id)
+		require.NoError(t, n.add(child.id, o.writer, list.AclPermissionsReader, o.reader))
+		n.setLimits(o.writer, &coordinatorproto.AccountLimitsSetRequest{SpaceMembersRead: 1, SpaceMembersWrite: 1})
+
+		require.ErrorIs(t, n.add(child.id, o.writer, list.AclPermissionsReader, o.admin), coordinatorproto.ErrSpaceLimitReached)
+		require.NoError(t, n.removeKeyless(child.id, o.admin, o.reader))
+		assert.Equal(t, list.AclPermissionsNone, n.permissions(child.id, o.reader))
+		assert.True(t, n.rotationPending(child.id))
+		require.NoError(t, n.rotate(child.id, o.writer))
+		assert.False(t, n.rotationPending(child.id))
+	})
+
 	t.Run("an Admin of the parent removes from a child only whom it could remove from the parent", func(t *testing.T) {
 		n := newNetwork(t, roomyLimits)
 		o := n.newOrg()
