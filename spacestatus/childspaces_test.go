@@ -12,6 +12,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+
+	"github.com/anyproto/any-sync-coordinator/deletionlog"
 )
 
 func newIdentity(t *testing.T) crypto.PubKey {
@@ -87,6 +90,20 @@ func (fx *fixture) setPending(t *testing.T, spaceId string, owner crypto.PubKey)
 		SpaceId:             spaceId,
 	}, SpaceStatusCreated)
 	require.NoError(t, err)
+}
+
+// conflictOnce is a deletion log that fails the first record of a space taken back as a write conflict does
+type conflictOnce struct {
+	deletionlog.DeletionLog
+	failed bool
+}
+
+func (l *conflictOnce) Add(ctx context.Context, spaceId, fileGroup string, status deletionlog.Status) (string, error) {
+	if status == deletionlog.StatusOk && !l.failed {
+		l.failed = true
+		return "", mongo.CommandError{Code: 112, Name: "WriteConflict", Labels: []string{"TransientTransactionError"}}
+	}
+	return l.DeletionLog.Add(ctx, spaceId, fileGroup, status)
 }
 
 func TestSpaceStatus_NewChildStatus(t *testing.T) {
@@ -171,6 +188,42 @@ func TestSpaceStatus_NewChildStatus(t *testing.T) {
 		fx.finalDelete(t, parentId, SpaceStatusDeletionPending)
 		require.ErrorIs(t, fx.forceChild(childId, creator, parentId), coordinatorproto.ErrParentSpaceDeleted)
 		assert.Equal(t, SpaceStatusDeletionPending, status())
+	})
+	t.Run("a forced sign that does not take the child back answers why", func(t *testing.T) {
+		fx := newChildFixture(t)
+		fx.newParent(t, parentId, owner)
+		require.NoError(t, fx.newChild(childId, creator, parentId))
+		// the child is in deletion by the account it was handed to
+		newOwner := newIdentity(t)
+		require.NoError(t, fx.ChangeOwner(ctx, childId, newOwner.Account()))
+		fx.setPending(t, childId, newOwner)
+
+		require.ErrorIs(t, fx.forceChild(childId, creator, parentId), coordinatorproto.ErrSpaceDeletionPending)
+		child, err := fx.Status(ctx, childId)
+		require.NoError(t, err)
+		assert.Equal(t, SpaceStatusDeletionPending, child.Status)
+	})
+	t.Run("a forced sign takes the child back again after a write conflict", func(t *testing.T) {
+		fx := newChildFixture(t)
+		fx.newParent(t, parentId, owner)
+		require.NoError(t, fx.newChild(childId, creator, parentId))
+		fx.setPending(t, childId, creator)
+		s := fx.SpaceStatus.(*spaceStatus)
+		takenBack := func() int64 {
+			n, err := s.db.Db().Collection("deletionLog").CountDocuments(ctx, bson.M{"spaceId": childId, "status": deletionlog.StatusOk})
+			require.NoError(t, err)
+			return n
+		}
+		logged := takenBack()
+		conflict := &conflictOnce{DeletionLog: s.deletionLog}
+		s.deletionLog = conflict
+
+		require.NoError(t, fx.forceChild(childId, creator, parentId))
+		assert.True(t, conflict.failed)
+		child, err := fx.Status(ctx, childId)
+		require.NoError(t, err)
+		assert.Equal(t, SpaceStatusCreated, child.Status)
+		assert.Equal(t, logged+1, takenBack())
 	})
 	t.Run("a deleted child answers that it is deleted before any check of its parent", func(t *testing.T) {
 		fx := newChildFixture(t)
