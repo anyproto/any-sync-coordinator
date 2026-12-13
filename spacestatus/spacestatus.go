@@ -344,10 +344,7 @@ func (s *spaceStatus) SpaceDelete(ctx context.Context, payload SpaceDeletion) (t
 	err = s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
 		entry, err := s.getEntryTx(txCtx, payload.SpaceId)
 		if err != nil {
-			if db.IsTransientTransactionError(err) {
-				return err
-			}
-			return coordinatorproto.ErrSpaceNotExists
+			return notFoundOrUnexpected(err)
 		}
 		switch entry.Type {
 		case SpaceTypeOneToOne:
@@ -510,12 +507,12 @@ func (s *spaceStatus) modifyStatus(ctx context.Context, change StatusChange, old
 		Status:   &oldStatus,
 		Identity: encodedIdentity,
 	}, op, options.FindOneAndUpdate().SetReturnDocument(options.After))
-	if res.Err() != nil {
-		// A WriteConflict (or other transient transaction error) must be
-		// propagated with its label intact so the enclosing Tx can retry it;
-		// it does not mean the status precondition failed.
-		if db.IsTransientTransactionError(res.Err()) {
-			return StatusEntry{}, res.Err()
+	if err = res.Err(); err != nil {
+		// Only a query that matched no document means the status precondition
+		// failed. A WriteConflict (or other transient transaction error) keeps
+		// its label so the enclosing Tx can retry it.
+		if !errors.Is(err, mongo.ErrNoDocuments) {
+			return StatusEntry{}, notFoundOrUnexpected(err)
 		}
 		curStatus, err := s.Status(ctx, change.SpaceId)
 		if err != nil {
