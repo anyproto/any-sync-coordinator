@@ -3,7 +3,9 @@ package coordinator
 import (
 	"context"
 	"errors"
+	"slices"
 
+	"github.com/anyproto/any-sync/commonspace/object/acl/aclrecordproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
 	"github.com/anyproto/any-sync/consensus/consensusproto/consensuserr"
@@ -26,6 +28,9 @@ type childRecord struct {
 	parentErr error
 	// author signed the record
 	author crypto.PubKey
+	// keyReceivers are the accounts the record gives the read key to: an account it adds, one whose
+	// request to join it accepts, one that joins by an invite and every account of its read key changes
+	keyReceivers []crypto.PubKey
 	// byParent is set when the record leans on the authority of the parent: its author does in the
 	// child what no permissions in the child allow
 	byParent bool
@@ -35,11 +40,10 @@ type childRecord struct {
 // record. Under that lock the read could wait for the consensus stream to load the parent, while the
 // stream waits for the lock to deliver a record of the child.
 func (c *coordinator) newChildRecord(ctx context.Context, parentSpaceId string, rec *consensusproto.RawRecord) (*childRecord, error) {
-	author, err := recordAuthor(rec)
+	r, err := readChildRecord(rec)
 	if err != nil {
 		return nil, err
 	}
-	r := &childRecord{author: author}
 	r.parentErr = c.acl.ReadState(ctx, parentSpaceId, func(parent *list.AclState) error {
 		accounts := parent.CurrentAccounts()
 		r.parent = make(parentPermissions, len(accounts))
@@ -54,14 +58,49 @@ func (c *coordinator) newChildRecord(ctx context.Context, parentSpaceId string, 
 	return r, nil
 }
 
-// recordAuthor returns the account that signed the record. The validation of the record verifies the
-// signature against it.
-func recordAuthor(rec *consensusproto.RawRecord) (crypto.PubKey, error) {
+// readChildRecord reads the account that signed the record and the accounts the record gives the read
+// key to. The validation of the record verifies the signature against the author.
+func readChildRecord(rec *consensusproto.RawRecord) (*childRecord, error) {
 	record := &consensusproto.Record{}
 	if err := record.UnmarshalVT(rec.Payload); err != nil {
 		return nil, err
 	}
-	return crypto.UnmarshalEd25519PublicKeyProto(record.Identity)
+	author, err := crypto.UnmarshalEd25519PublicKeyProto(record.Identity)
+	if err != nil {
+		return nil, err
+	}
+	data := &aclrecordproto.AclData{}
+	if err = data.UnmarshalVT(record.Data); err != nil {
+		return nil, err
+	}
+	var receivers [][]byte
+	for _, content := range data.GetAclContent() {
+		for _, addition := range content.GetAccountsAdd().GetAdditions() {
+			receivers = append(receivers, addition.GetIdentity())
+		}
+		if accept := content.GetRequestAccept(); accept != nil {
+			receivers = append(receivers, accept.GetIdentity())
+		}
+		if join := content.GetInviteJoin(); join != nil {
+			receivers = append(receivers, join.GetIdentity())
+		}
+		// a read key change comes alone or in a removal
+		for _, key := range slices.Concat(
+			content.GetReadKeyChange().GetAccountKeys(),
+			content.GetAccountRemove().GetReadKeyChange().GetAccountKeys(),
+		) {
+			receivers = append(receivers, key.GetIdentity())
+		}
+	}
+	r := &childRecord{author: author, keyReceivers: make([]crypto.PubKey, 0, len(receivers))}
+	for _, receiver := range receivers {
+		key, err := crypto.UnmarshalEd25519PublicKeyProto(receiver)
+		if err != nil {
+			return nil, err
+		}
+		r.keyReceivers = append(r.keyReceivers, key)
+	}
+	return r, nil
 }
 
 // authorize tells what the parent lets the author of the record do in the child: an Admin or the
@@ -152,16 +191,21 @@ func isMember(permissions list.AclPermissions) bool {
 	return !permissions.NoPermissions() && !permissions.IsGuest()
 }
 
-// checkAdmission refuses a record that makes an account a member of the child, or posts its request
-// to join, when the account is not a member of the parent. A request is checked when it is posted and
-// again when it is accepted, as the account can leave the parent in between.
+// checkAdmission refuses a record that makes an account a member of the child, gives it the read key
+// or posts its request to join, when the account is not a member of the parent. A request is checked
+// when it is posted and again when it is accepted, as the account can leave the parent in between.
 func (r *childRecord) checkAdmission(before, after *list.AclState) error {
-	var entering []crypto.PubKey
+	// an account that gets the key can end the record without a role
+	entering := slices.Clone(r.keyReceivers)
 	for _, account := range after.CurrentAccounts() {
-		if isMember(account.Permissions) && !isMember(before.Permissions(account.PubKey)) {
+		if isMember(account.Permissions) {
 			entering = append(entering, account.PubKey)
 		}
 	}
+	// an account that was in the child before the record keeps its place and gets its next keys
+	entering = slices.DeleteFunc(entering, func(account crypto.PubKey) bool {
+		return isMember(before.Permissions(account))
+	})
 	requests, err := after.JoinRecords(false)
 	if err != nil {
 		return err

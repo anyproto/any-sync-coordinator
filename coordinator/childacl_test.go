@@ -2,9 +2,13 @@ package coordinator
 
 import (
 	"testing"
+	"time"
 
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
+	"github.com/anyproto/any-sync/commonspace/object/acl/aclrecordproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list/listtest"
+	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
@@ -116,6 +120,37 @@ func (f *family) childPermissions(t *testing.T, account *accountdata.AccountKeys
 	return permissionsOf(f.aclOf(t, testChildId, f.childOwner), account)
 }
 
+// oneRecord builds one record of the child with the contents of the steps. A step builds the record
+// that would follow the steps before it.
+func (f *family) oneRecord(t *testing.T, author *accountdata.AccountKeys, steps ...func(list.AclRecordBuilder) (*consensusproto.RawRecord, error)) *consensusproto.RawRecord {
+	records := f.consensus.log(testChildId)
+	head := records[len(records)-1].Id
+	var contents []*aclrecordproto.AclContentValue
+	for _, step := range steps {
+		storage, err := list.NewInMemoryStorage(testChildId, records)
+		require.NoError(t, err)
+		acl, err := list.BuildAclListWithIdentity(author, storage, recordverifier.NewValidateFull())
+		require.NoError(t, err)
+		rec, err := step(acl.RecordBuilder())
+		require.NoError(t, err)
+		record := &consensusproto.Record{}
+		require.NoError(t, record.UnmarshalVT(rec.Payload))
+		data := &aclrecordproto.AclData{}
+		require.NoError(t, data.UnmarshalVT(record.Data))
+		contents = append(contents, data.AclContent...)
+		records = append(records, listtest.WrapAclRecord(rec))
+	}
+	data, err := (&aclrecordproto.AclData{AclContent: contents}).MarshalVT()
+	require.NoError(t, err)
+	identity, err := author.SignKey.GetPublic().Marshall()
+	require.NoError(t, err)
+	payload, err := (&consensusproto.Record{PrevId: head, Identity: identity, Data: data, Timestamp: time.Now().Unix()}).MarshalVT()
+	require.NoError(t, err)
+	signature, err := author.SignKey.Sign(payload)
+	require.NoError(t, err)
+	return &consensusproto.RawRecord{Payload: payload, Signature: signature}
+}
+
 func TestCoordinator_ChildAdmission(t *testing.T) {
 	t.Run("a member of the parent is added, whatever its role there", func(t *testing.T) {
 		f := newFamily(t)
@@ -153,6 +188,64 @@ func TestCoordinator_ChildAdmission(t *testing.T) {
 		require.NoError(t, batch(f.parentWriter))
 		assert.Equal(t, list.AclPermissionsNone, f.childPermissions(t, f.parentReader))
 		assert.Equal(t, list.AclPermissionsWriter, f.childPermissions(t, f.parentWriter))
+	})
+	t.Run("a record that adds an account and leaves it without a role takes only a member of the parent", func(t *testing.T) {
+		f := newFamily(t)
+		require.NoError(t, f.add(t, list.AclPermissionsReader, f.parentReader))
+		// the addition gives the account the read key, whatever the record does with its role after
+		batch := func(added *accountdata.AccountKeys) error {
+			res, err := f.childBuilder(t, f.childOwner).BuildBatchRequest(list.BatchRequestPayload{
+				Removals: removePayload(t, f.parentReader),
+				Additions: []list.AccountAdd{{
+					Identity:    added.SignKey.GetPublic(),
+					Permissions: list.AclPermissionsReader,
+					Metadata:    []byte("metadata"),
+				}},
+				Changes: []list.PermissionChangePayload{{
+					Identity:    added.SignKey.GetPublic(),
+					Permissions: list.AclPermissionsNone,
+				}},
+			})
+			return f.addToChild(t, f.childOwner, res.Rec, err)
+		}
+		require.ErrorIs(t, batch(f.outsider), coordinatorproto.ErrNotParentMember)
+		assert.Equal(t, list.AclPermissionsReader, f.childPermissions(t, f.parentReader))
+		require.NoError(t, batch(f.parentWriter))
+		assert.Equal(t, list.AclPermissionsNone, f.childPermissions(t, f.parentReader))
+		assert.Equal(t, list.AclPermissionsNone, f.childPermissions(t, f.parentWriter))
+	})
+	t.Run("a record that gives an account a role, changes the read key and takes the role back takes only a member of the parent", func(t *testing.T) {
+		f := newFamily(t)
+		// both accounts were removed from the child, the first one left the parent too
+		left, stayed := f.parentReader, f.parentWriter
+		require.NoError(t, f.add(t, list.AclPermissionsReader, left, stayed))
+		f.putRemoval(t, testParentId, f.parentOwner, left)
+		require.NoError(t, f.remove(t, left, stayed))
+
+		// the read key change gives the new key to every account with a role, so to the account too
+		record := func(account *accountdata.AccountKeys) *consensusproto.RawRecord {
+			setRole := func(permissions list.AclPermissions) func(list.AclRecordBuilder) (*consensusproto.RawRecord, error) {
+				return func(builder list.AclRecordBuilder) (*consensusproto.RawRecord, error) {
+					return builder.BuildPermissionChange(list.PermissionChangePayload{
+						Identity:    account.SignKey.GetPublic(),
+						Permissions: permissions,
+					})
+				}
+			}
+			return f.oneRecord(t, f.childOwner,
+				setRole(list.AclPermissionsReader),
+				func(builder list.AclRecordBuilder) (*consensusproto.RawRecord, error) {
+					return builder.BuildReadKeyChange(removePayload(t).Change)
+				},
+				setRole(list.AclPermissionsNone),
+			)
+		}
+		head := f.aclOf(t, testChildId, f.childOwner).Head().Id
+		require.ErrorIs(t, f.addToChild(t, f.childOwner, record(left), nil), coordinatorproto.ErrNotParentMember)
+		assert.Equal(t, head, f.aclOf(t, testChildId, f.childOwner).Head().Id)
+		require.NoError(t, f.addToChild(t, f.childOwner, record(stayed), nil))
+		assert.NotEqual(t, head, f.aclOf(t, testChildId, f.childOwner).Head().Id)
+		assert.Equal(t, list.AclPermissionsNone, f.childPermissions(t, stayed))
 	})
 	t.Run("nobody is added as a guest, a member of the parent or not, whoever adds it", func(t *testing.T) {
 		f := newFamily(t)
@@ -195,13 +288,14 @@ func TestCoordinator_ChildAdmission(t *testing.T) {
 			})
 			return f.addRecord(t, testChildId, joiner, rec, err)
 		}
-		accept := func(requestId string) error {
+		acceptAs := func(requestId string, permissions list.AclPermissions) error {
 			rec, err := f.childBuilder(t, f.childOwner).BuildRequestAccept(list.RequestAcceptPayload{
 				RequestRecordId: requestId,
-				Permissions:     list.AclPermissionsWriter,
+				Permissions:     permissions,
 			})
 			return f.addToChild(t, f.childOwner, rec, err)
 		}
+		accept := func(requestId string) error { return acceptAs(requestId, list.AclPermissionsWriter) }
 		pending := func() int {
 			requests, err := f.aclOf(t, testChildId, f.childOwner).AclState().JoinRecords(false)
 			require.NoError(t, err)
@@ -226,6 +320,9 @@ func TestCoordinator_ChildAdmission(t *testing.T) {
 		f.putRemoval(t, testParentId, f.parentOwner, f.parentWriter)
 		require.ErrorIs(t, accept(posted.Id), coordinatorproto.ErrNotParentMember)
 		assert.Equal(t, list.AclPermissionsNone, f.childPermissions(t, f.parentWriter))
+		// nor without a role, which gives it the read key all the same
+		require.ErrorIs(t, acceptAs(posted.Id, list.AclPermissionsNone), coordinatorproto.ErrNotParentMember)
+		assert.Equal(t, 1, pending())
 
 		// its pending request does not hold up the records of others
 		require.NoError(t, f.add(t, list.AclPermissionsReader, f.parentAdmin))
@@ -257,6 +354,12 @@ func TestCoordinator_ChildAdmission(t *testing.T) {
 			Permissions: list.AclPermissionsWriter,
 		})
 		require.NoError(t, f.addToChild(t, f.childOwner, rec, err))
+		assert.Equal(t, list.AclPermissionsWriter, f.childPermissions(t, f.parentReader))
+		// it gets the next read keys: of a read key change, and of the removal of another member
+		rec, err = f.childBuilder(t, f.childOwner).BuildReadKeyChange(removePayload(t).Change)
+		require.NoError(t, f.addToChild(t, f.childOwner, rec, err))
+		require.NoError(t, f.add(t, list.AclPermissionsReader, f.parentAdmin))
+		require.NoError(t, f.remove(t, f.parentAdmin))
 		assert.Equal(t, list.AclPermissionsWriter, f.childPermissions(t, f.parentReader))
 		// it is not added again
 		require.NoError(t, f.remove(t, f.parentReader))
