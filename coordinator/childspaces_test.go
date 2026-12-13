@@ -2,6 +2,7 @@ package coordinator
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"testing"
 	"time"
@@ -430,6 +431,7 @@ func TestCoordinator_SpaceDeleteChild(t *testing.T) {
 		fx := newFixture(t)
 		defer fx.finish(t)
 		fx.spaceStatus.EXPECT().Status(deleteCtx, testChildId).Return(childEntry(caller), nil)
+		fx.acl.EXPECT().OwnerPubKey(deleteCtx, testParentId).Return(other, nil)
 		expectDelete(fx, testChildId, "", nil)
 
 		toBeDeleted, err := fx.SpaceDelete(deleteCtx, testChildId, 60, []byte("payload"), "payload.id")
@@ -440,6 +442,16 @@ func TestCoordinator_SpaceDeleteChild(t *testing.T) {
 		fx := newFixture(t)
 		defer fx.finish(t)
 		fx.spaceStatus.EXPECT().Status(deleteCtx, testChildId).Return(childEntry(other), nil)
+		fx.acl.EXPECT().OwnerPubKey(deleteCtx, testParentId).Return(caller, nil)
+		expectDelete(fx, testChildId, testParentId, nil)
+
+		_, err := fx.SpaceDelete(deleteCtx, testChildId, 60, []byte("payload"), "payload.id")
+		require.NoError(t, err)
+	})
+	t.Run("the Owner of the parent deletes a child it owns as the Owner of the parent", func(t *testing.T) {
+		fx := newFixture(t)
+		defer fx.finish(t)
+		fx.spaceStatus.EXPECT().Status(deleteCtx, testChildId).Return(childEntry(caller), nil)
 		fx.acl.EXPECT().OwnerPubKey(deleteCtx, testParentId).Return(caller, nil)
 		expectDelete(fx, testChildId, testParentId, nil)
 
@@ -484,6 +496,29 @@ func TestCoordinator_SpaceDeleteChild(t *testing.T) {
 
 			_, err := fx.SpaceDelete(deleteCtx, testChildId, 60, []byte("payload"), "payload.id")
 			require.ErrorIs(t, err, tc.err, name)
+			fx.finish(t)
+		}
+	})
+	t.Run("without the acl of the parent on the network the owner of a child deletes it as its owner", func(t *testing.T) {
+		fx := newFixture(t)
+		defer fx.finish(t)
+		fx.spaceStatus.EXPECT().Status(deleteCtx, testChildId).Return(childEntry(caller), nil)
+		fx.acl.EXPECT().OwnerPubKey(deleteCtx, testParentId).Return(nil, consensuserr.ErrLogNotFound)
+		// a child that is deleted already answers as any deleted space
+		expectDelete(fx, testChildId, "", coordinatorproto.ErrSpaceIsDeleted)
+
+		_, err := fx.SpaceDelete(deleteCtx, testChildId, 60, []byte("payload"), "payload.id")
+		require.ErrorIs(t, err, coordinatorproto.ErrSpaceIsDeleted)
+	})
+	t.Run("the acl of the parent cannot be read", func(t *testing.T) {
+		readErr := errors.New("consensus does not answer")
+		for name, childOwner := range map[string]crypto.PubKey{"the caller owns the child": caller, "another account owns the child": other} {
+			fx := newFixture(t)
+			fx.spaceStatus.EXPECT().Status(deleteCtx, testChildId).Return(childEntry(childOwner), nil)
+			fx.acl.EXPECT().OwnerPubKey(deleteCtx, testParentId).Return(nil, readErr)
+
+			_, err := fx.SpaceDelete(deleteCtx, testChildId, 60, []byte("payload"), "payload.id")
+			require.ErrorIs(t, err, readErr, name)
 			fx.finish(t)
 		}
 	})

@@ -177,8 +177,7 @@ func TestChildScenario_RevivalNeedsParent(t *testing.T) {
 	})
 	t.Run("not by a forced sign after the parent is deleted", func(t *testing.T) {
 		n, owner, tech, organization, child := ownOrganization(t)
-		// the deletion of the child ends after the one of the organization
-		require.NoError(t, n.deleteSpace(owner, child.id))
+		// the deletion of the organization ends before the one of the child
 		require.NoError(t, n.deleteAccount(owner))
 		n.endDeletionPeriod(organization.id)
 		// the account is out of its deletion, the organization is deleted
@@ -189,7 +188,6 @@ func TestChildScenario_RevivalNeedsParent(t *testing.T) {
 	})
 	t.Run("not by a forced sign of a deleted account", func(t *testing.T) {
 		n, owner, tech, organization, child := ownOrganization(t)
-		require.NoError(t, n.deleteSpace(owner, child.id))
 		require.NoError(t, n.deleteAccount(owner))
 		n.endDeletionPeriod(organization.id)
 		n.endDeletionPeriod(tech.id)
@@ -283,6 +281,35 @@ func TestChildScenario_DeletionByParentOwner(t *testing.T) {
 		assert.Equal(t, spacestatus.SpaceStatusCreated, n.status(own.id).Status)
 		assert.Equal(t, spacestatus.SpaceStatusDeletionPending, n.status(child.id).Status)
 	})
+}
+
+// An account that owns a child and is the Owner of its parent deletes the child as that Owner, by
+// either request, and takes the deletion back by none of its ways.
+func TestChildScenario_DeletionByOwnerOfChildAndParent(t *testing.T) {
+	for name, deleteChild := range map[string]func(n *network, owner *accountdata.AccountKeys, childId string) error{
+		"SpaceDelete":                  (*network).deleteSpace,
+		"the deprecated status change": (*network).deleteByStatusChange,
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := newNetwork(t, roomyLimits)
+			owner := newAccount(t)
+			require.NoError(t, n.sign(owner, newTechSpace(t, owner), false))
+			organization := n.newOrganization(owner)
+			child := n.mustCreateChild(owner, organization.id)
+
+			require.NoError(t, deleteChild(n, owner, child.id))
+			entry := n.status(child.id)
+			require.Equal(t, spacestatus.SpaceStatusDeletionPending, entry.Status)
+			assert.True(t, entry.DeletedByParentOwner)
+
+			require.ErrorIs(t, n.sign(owner, child, true), coordinatorproto.ErrSpaceIsDeleted)
+			require.ErrorIs(t, n.revertDeletion(owner, child.id), coordinatorproto.ErrParentPermissionDenied)
+			require.NoError(t, n.deleteAccount(owner))
+			require.NoError(t, n.revertAccountDeletion(owner))
+			assert.Equal(t, spacestatus.SpaceStatusCreated, n.status(organization.id).Status)
+			assert.Equal(t, spacestatus.SpaceStatusDeletionPending, n.status(child.id).Status)
+		})
+	}
 }
 
 // The Owner of the parent deletes a child that is in deletion by its owner. The deletion is then the one

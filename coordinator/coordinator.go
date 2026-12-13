@@ -200,8 +200,8 @@ func (c *coordinator) SpaceDelete(ctx context.Context, spaceId string, deletionD
 }
 
 // ownerOfParent returns the parent of a child space for an account that deletes the child as the
-// owner of that parent, and nothing for the owner of the child or for another space. An account that
-// owns neither the child nor its parent is refused.
+// Owner of that parent, whether or not it owns the child too, and nothing for an account that owns
+// only the child or for another space. An account that owns neither the child nor its parent is refused.
 func (c *coordinator) ownerOfParent(ctx context.Context, spaceId string, account crypto.PubKey) (parentSpaceId string, err error) {
 	entry, err := c.spaceStatus.Status(ctx, spaceId)
 	if err != nil {
@@ -210,20 +210,28 @@ func (c *coordinator) ownerOfParent(ctx context.Context, spaceId string, account
 		}
 		return "", err
 	}
-	if entry.ParentSpaceId == "" || entry.Identity == account.Account() {
+	if entry.ParentSpaceId == "" {
 		return "", nil
 	}
+	ownsChild := entry.Identity == account.Account()
 	parentOwner, err := c.acl.OwnerPubKey(ctx, entry.ParentSpaceId)
 	if err != nil {
-		if errors.Is(err, consensuserr.ErrLogNotFound) {
-			return "", c.parentAclNotFound(ctx, entry.ParentSpaceId)
+		if !errors.Is(err, consensuserr.ErrLogNotFound) {
+			return "", err
 		}
-		return "", err
+		// a parent without an acl on the network has no Owner to delete as
+		if ownsChild {
+			return "", nil
+		}
+		return "", c.parentAclNotFound(ctx, entry.ParentSpaceId)
 	}
-	if !parentOwner.Equals(account) {
+	if parentOwner.Equals(account) {
+		return entry.ParentSpaceId, nil
+	}
+	if !ownsChild {
 		return "", coordinatorproto.ErrParentPermissionDenied
 	}
-	return entry.ParentSpaceId, nil
+	return "", nil
 }
 
 // StatusChange is deprecated use only for backwards compatibility
@@ -240,8 +248,12 @@ func (c *coordinator) StatusChange(ctx context.Context, spaceId string, deletion
 		return
 	}
 	status := spacestatus.SpaceStatusCreated
+	var ownerOfParent string
 	if payload != nil {
 		status = spacestatus.SpaceStatusDeletionPending
+		if ownerOfParent, err = c.ownerOfParent(ctx, spaceId, accountPubKey); err != nil {
+			return
+		}
 	}
 	return c.spaceStatus.ChangeStatus(ctx, spacestatus.StatusChange{
 		DeletionPayloadType: payloadType,
@@ -252,6 +264,8 @@ func (c *coordinator) StatusChange(ctx context.Context, spaceId string, deletion
 		PeerId:              peerId,
 		SpaceId:             spaceId,
 		NetworkId:           c.nodeConf.Configuration().NetworkId,
+		// the owner of a child that is the Owner of its parent deletes it as that Owner
+		ByParentOwner: ownerOfParent != "",
 	})
 }
 

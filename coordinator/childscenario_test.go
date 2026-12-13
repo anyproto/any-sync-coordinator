@@ -368,6 +368,22 @@ func (n *network) deleteSpace(account *accountdata.AccountKeys, spaceId string) 
 	return err
 }
 
+// deleteByStatusChange asks the coordinator to delete the space for the account through the deprecated
+// status change
+func (n *network) deleteByStatusChange(account *accountdata.AccountKeys, spaceId string) error {
+	confirm, err := coordinatorproto.PrepareDeleteConfirmation(account.SignKey, spaceId, "peer.id", "")
+	require.NoError(n.t, err)
+	payload, err := confirm.MarshalVT()
+	require.NoError(n.t, err)
+	_, err = n.c.drpcHandler.SpaceStatusChange(n.ctx(account), &coordinatorproto.SpaceStatusChangeRequest{
+		SpaceId:             spaceId,
+		DeletionPayloadType: coordinatorproto.DeletionPayloadType_Confirm,
+		DeletionPayload:     payload,
+		DeletionPayloadId:   "payload.id",
+	})
+	return err
+}
+
 // revertDeletion takes back the pending deletion of the space through the deprecated status change
 func (n *network) revertDeletion(account *accountdata.AccountKeys, spaceId string) error {
 	_, err := n.c.drpcHandler.SpaceStatusChange(n.ctx(account), &coordinatorproto.SpaceStatusChangeRequest{SpaceId: spaceId})
