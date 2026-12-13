@@ -79,7 +79,12 @@ func (r *rpcHandler) AccountRevertDeletion(ctx context.Context, request *coordin
 func (r *rpcHandler) convertStatus(status spacestatus.StatusEntry) *coordinatorproto.SpaceStatusPayload {
 	var timestamp int64
 	if status.Status != spacestatus.SpaceStatusCreated {
-		timestamp = time.Unix(status.DeletionTimestamp, 0).Add(r.c.deletionPeriod).Unix()
+		// the date the deleter acts on; records without one fall back to
+		// the request time plus the configured period, as the deleter does
+		timestamp = status.ToBeDeletedTimestamp
+		if timestamp == 0 {
+			timestamp = time.Unix(status.DeletionTimestamp, 0).Add(r.c.deletionPeriod).Unix()
+		}
 	}
 	return &coordinatorproto.SpaceStatusPayload{
 		Status:            coordinatorproto.SpaceStatus(status.Status),
@@ -157,17 +162,16 @@ func (r *rpcHandler) SpaceStatusCheckMany(ctx context.Context, req *coordinatorp
 		WriteMembers: aLimits.SpaceMembersWrite,
 	}
 
-	var status spacestatus.StatusEntry
 	for _, spaceId := range req.SpaceIds {
-		status, err = r.c.StatusCheck(ctx, spaceId)
-		if err != nil {
-			if errors.Is(err, coordinatorproto.ErrSpaceNotExists) {
+		status, sErr := r.c.StatusCheck(ctx, spaceId)
+		if sErr != nil {
+			if errors.Is(sErr, coordinatorproto.ErrSpaceNotExists) {
 				resp.Payloads = append(resp.Payloads, &coordinatorproto.SpaceStatusPayload{
 					Status: coordinatorproto.SpaceStatus_SpaceStatusNotExists,
 				})
 				continue
 			}
-			return nil, err
+			return nil, sErr
 		}
 		st := r.convertStatus(status)
 		if status.Identity == accountIdentity {

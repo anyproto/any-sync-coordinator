@@ -177,13 +177,24 @@ func TestChildScenario_RevivalNeedsParent(t *testing.T) {
 	})
 	t.Run("not by a forced sign after the parent is deleted", func(t *testing.T) {
 		n, owner, tech, organization, child := ownOrganization(t)
-		// the deletion of the child ends after the one of the account
+		// the deletion of the child ends after the one of the organization
+		require.NoError(t, n.deleteSpace(owner, child.id))
+		require.NoError(t, n.deleteAccount(owner))
+		n.endDeletionPeriod(organization.id)
+		// the account is out of its deletion, the organization is deleted
+		require.NoError(t, n.revertDeletion(owner, tech.id))
+
+		require.ErrorIs(t, n.sign(owner, child, true), coordinatorproto.ErrParentSpaceDeleted)
+		assert.Equal(t, pending, n.status(child.id).Status)
+	})
+	t.Run("not by a forced sign of a deleted account", func(t *testing.T) {
+		n, owner, tech, organization, child := ownOrganization(t)
 		require.NoError(t, n.deleteSpace(owner, child.id))
 		require.NoError(t, n.deleteAccount(owner))
 		n.endDeletionPeriod(organization.id)
 		n.endDeletionPeriod(tech.id)
 
-		require.ErrorIs(t, n.sign(owner, child, true), coordinatorproto.ErrParentSpaceDeleted)
+		require.ErrorIs(t, n.sign(owner, child, true), coordinatorproto.ErrAccountIsDeleted)
 		assert.Equal(t, pending, n.status(child.id).Status)
 	})
 	t.Run("not by reverting the deletion of the account, which comes back with its other spaces", func(t *testing.T) {

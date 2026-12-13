@@ -117,6 +117,7 @@ type SpaceStatus interface {
 	AccountDelete(ctx context.Context, payload AccountDeletion) (toBeDeleted int64, err error)
 	AccountRevertDeletion(ctx context.Context, payload AccountInfo) (err error)
 	Status(ctx context.Context, spaceId string) (entry StatusEntry, err error)
+	StatusMany(ctx context.Context, spaceIds []string) (entries map[string]StatusEntry, err error)
 	// Children returns the children of a space, each until its deletion is final
 	Children(ctx context.Context, parentSpaceId string) (children []StatusEntry, err error)
 
@@ -127,6 +128,9 @@ type SpaceStatus interface {
 	// that records a space's final deletion (StatusRemove) in the deletion log.
 	// Call during component Init only.
 	RegisterSpaceRemoveHook(fn func(txCtx mongo.SessionContext, spaceId string) error)
+	// RegisterOwnerChangeHook registers fn to run inside the same transaction
+	// that updates a non-1:1 space's owner (ChangeOwner). Call during Init only.
+	RegisterOwnerChangeHook(fn func(txCtx mongo.SessionContext, spaceId, newOwnerId string) error)
 
 	app.ComponentRunnable
 }
@@ -145,10 +149,15 @@ type spaceStatus struct {
 	deletionLog      deletionlog.DeletionLog
 	deletionPeriod   time.Duration
 	spaceRemoveHooks []func(txCtx mongo.SessionContext, spaceId string) error
+	ownerChangeHooks []func(txCtx mongo.SessionContext, spaceId, newOwnerId string) error
 }
 
 func (s *spaceStatus) RegisterSpaceRemoveHook(fn func(txCtx mongo.SessionContext, spaceId string) error) {
 	s.spaceRemoveHooks = append(s.spaceRemoveHooks, fn)
+}
+
+func (s *spaceStatus) RegisterOwnerChangeHook(fn func(txCtx mongo.SessionContext, spaceId, newOwnerId string) error) {
+	s.ownerChangeHooks = append(s.ownerChangeHooks, fn)
 }
 
 type findStatusQuery struct {
@@ -218,7 +227,11 @@ func (s *spaceStatus) AccountDelete(ctx context.Context, payload AccountDeletion
 	)
 	err = s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
 		// Find tech space with SpaceStatusCreated status for the given identity
-		if !s.accountStatusFindTx(txCtx, identity, SpaceStatusCreated) {
+		live, err := s.accountStatusFindTx(txCtx, identity, SpaceStatusCreated)
+		if err != nil {
+			return err
+		}
+		if !live {
 			return coordinatorproto.ErrAccountIsDeleted
 		}
 		status := SpaceStatusCreated
@@ -270,7 +283,11 @@ func (s *spaceStatus) AccountRevertDeletion(ctx context.Context, payload Account
 		identity = payload.Identity.Account()
 	}
 	return s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
-		if !s.accountStatusFindTx(txCtx, identity, SpaceStatusDeletionPending) {
+		pending, err := s.accountStatusFindTx(txCtx, identity, SpaceStatusDeletionPending)
+		if err != nil {
+			return err
+		}
+		if !pending {
 			return coordinatorproto.ErrUnexpected
 		}
 		// Find all spaces with SpaceStatusDeletionPending status for the given identity. A child that
@@ -536,12 +553,69 @@ func (s *spaceStatus) Children(ctx context.Context, parentSpaceId string) (child
 	return children, nil
 }
 
-func (s *spaceStatus) accountStatusFindTx(txCtx mongo.SessionContext, identity string, status int) (found bool) {
-	err := s.spaces.FindOne(txCtx, newTechAccountQuery(identity, status)).Err()
-	if err == nil {
-		return true
+func (s *spaceStatus) StatusMany(ctx context.Context, spaceIds []string) (entries map[string]StatusEntry, err error) {
+	entries = make(map[string]StatusEntry, len(spaceIds))
+	if len(spaceIds) == 0 {
+		return entries, nil
 	}
-	return false
+	cur, err := s.spaces.Find(ctx, bson.M{"_id": bson.M{"$in": spaceIds}})
+	if err != nil {
+		return nil, unexpectedOrTransient(err)
+	}
+	defer func() {
+		_ = cur.Close(ctx)
+	}()
+	for cur.Next(ctx) {
+		var entry StatusEntry
+		if err = cur.Decode(&entry); err != nil {
+			return nil, unexpectedOrTransient(err)
+		}
+		entries[entry.SpaceId] = entry
+	}
+	if err = cur.Err(); err != nil {
+		return nil, unexpectedOrTransient(err)
+	}
+	return entries, nil
+}
+
+func (s *spaceStatus) accountStatusFindTx(txCtx mongo.SessionContext, identity string, status int) (found bool, err error) {
+	return s.existsTx(txCtx, newTechAccountQuery(identity, status))
+}
+
+// accountDeletedTx reports a deleted account: a tech space, or a legacy
+// untyped space deleted with its account, is deleted and no tech-like
+// space is live.
+func (s *spaceStatus) accountDeletedTx(txCtx mongo.SessionContext, identity string) (bool, error) {
+	deleted, err := s.existsTx(txCtx, bson.M{
+		"identity": identity,
+		"status":   SpaceStatusDeleted,
+		"$or": []bson.M{
+			{"type": SpaceTypeTech},
+			{"type": bson.M{"$exists": false}, "deletionPayloadType": coordinatorproto.DeletionPayloadType_Account},
+		},
+	})
+	if err != nil || !deleted {
+		return false, err
+	}
+	live, err := s.accountStatusFindTx(txCtx, identity, SpaceStatusCreated)
+	if err != nil {
+		return false, err
+	}
+	return !live, nil
+}
+
+func (s *spaceStatus) existsTx(txCtx mongo.SessionContext, filter any) (bool, error) {
+	err := s.spaces.FindOne(txCtx, filter).Err()
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	if !db.IsTransientTransactionError(err) {
+		log.Info("unexpected error received", zap.Error(err))
+	}
+	return false, unexpectedOrTransient(err)
 }
 
 func (s *spaceStatus) getEntryTx(txCtx mongo.SessionContext, spaceId string) (entry StatusEntry, err error) {
@@ -691,7 +765,11 @@ func (s *spaceStatus) countChildrenOfOwnerTx(txCtx mongo.SessionContext, owner s
 
 func (s *spaceStatus) newStatus(ctx context.Context, spaceId string, identity crypto.PubKey, spaceType SpaceType, headerType string, force bool, parentSpaceId string, limit ChildSpacesLimit, creatorChecked bool) error {
 	return s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
-		if s.accountStatusFindTx(txCtx, identity.Account(), SpaceStatusDeletionPending) {
+		pending, err := s.accountStatusFindTx(txCtx, identity.Account(), SpaceStatusDeletionPending)
+		if err != nil {
+			return err
+		}
+		if pending {
 			return coordinatorproto.ErrAccountIsDeleted
 		}
 		isChild := parentSpaceId != ""
@@ -703,6 +781,17 @@ func (s *spaceStatus) newStatus(ctx context.Context, spaceId string, identity cr
 		if entry.Status == SpaceStatusCreated && !notFound {
 			// save back compatibility
 			return nil
+		}
+		if notFound || force {
+			// a deleted account registers and revives nothing; an identity
+			// that still has a live tech space keeps registering
+			deleted, err := s.accountDeletedTx(txCtx, identity.Account())
+			if err != nil {
+				return err
+			}
+			if deleted {
+				return coordinatorproto.ErrAccountIsDeleted
+			}
 		}
 		// only a child that takes a place is checked against the limit
 		takesPlace := isChild && TakesChildPlace(!notFound, entry, force)
@@ -737,11 +826,13 @@ func (s *spaceStatus) newStatus(ctx context.Context, spaceId string, identity cr
 		if !inserted {
 			// a forced sign takes a deleted space back, but not a child that the owner of its parent deleted
 			if force && !entry.DeletedByParentOwner {
-				_, err = s.setStatusTx(txCtx, StatusChange{
+				if _, err = s.setStatusTx(txCtx, StatusChange{
 					Identity: identity,
 					Status:   SpaceStatusCreated,
 					SpaceId:  spaceId,
-				}, entry.Status)
+				}, entry.Status); err != nil {
+					return err
+				}
 			} else {
 				return coordinatorproto.ErrSpaceIsDeleted
 			}
@@ -761,6 +852,10 @@ func (s *spaceStatus) MakeShareable(ctx context.Context, spaceId string, spaceTy
 		entry, err := s.Status(txCtx, spaceId)
 		if err != nil {
 			return err
+		}
+		// a space in deletion, alone or with its account, stays as it is
+		if entry.Status != SpaceStatusCreated {
+			return coordinatorproto.ErrSpaceIsDeleted
 		}
 		// already shareable
 		if entry.IsShareable {
@@ -828,10 +923,26 @@ func (s *spaceStatus) checkLimitTx(txCtx mongo.SessionContext, identity crypto.P
 }
 
 func (s *spaceStatus) ChangeOwner(ctx context.Context, spaceId, ownerId string) (err error) {
-	_, err = s.spaces.UpdateOne(ctx, bson.D{{"_id", spaceId}}, bson.D{{"$set", bson.D{
-		{"identity", ownerId},
-	}}})
-	return
+	return s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
+		res, err := s.spaces.UpdateOne(txCtx, bson.M{
+			"_id":  spaceId,
+			"type": bson.M{"$ne": SpaceTypeOneToOne},
+		}, bson.D{{"$set", bson.D{
+			{"identity", ownerId},
+		}}})
+		if err != nil {
+			return unexpectedOrTransient(err)
+		}
+		if res.MatchedCount == 0 {
+			return nil
+		}
+		for _, hook := range s.ownerChangeHooks {
+			if err = hook(txCtx, spaceId, ownerId); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *spaceStatus) Init(a *app.App) (err error) {
@@ -840,7 +951,7 @@ func (s *spaceStatus) Init(a *app.App) (err error) {
 	s.childLocks = s.db.Db().Collection(childLocksCollName)
 	s.verifier = getChangeVerifier()
 	s.conf = a.MustComponent("config").(configProvider).GetSpaceStatus()
-	s.deletionPeriod = time.Duration(s.conf.DeletionPeriodDays*24) * time.Hour
+	s.deletionPeriod = s.conf.GetDeletionPeriod()
 	s.deleter = getSpaceDeleter(s.conf.RunSeconds, s.deletionPeriod)
 	s.deletionLog = app.MustComponent[deletionlog.DeletionLog](a)
 	return

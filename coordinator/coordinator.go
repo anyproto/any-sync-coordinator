@@ -87,8 +87,7 @@ type coordinator struct {
 
 func (c *coordinator) Init(a *app.App) (err error) {
 	c.nodeConf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
-	delDays := a.MustComponent(config.CName).(*config.Config).SpaceStatus.DeletionPeriodDays
-	c.deletionPeriod = time.Duration(delDays*24) * time.Hour
+	c.deletionPeriod = a.MustComponent(config.CName).(*config.Config).SpaceStatus.GetDeletionPeriod()
 	c.drpcHandler = &rpcHandler{c: c}
 	c.account = a.MustComponent(accountservice.CName).(accountservice.Service).Account()
 	c.spaceStatus = a.MustComponent(spacestatus.CName).(spacestatus.SpaceStatus)
@@ -467,8 +466,7 @@ func (c *coordinator) AclAddRecord(ctx context.Context, spaceId string, payload 
 	}
 
 	hasGuestRole := spacestatus.HasGuestRole(statusEntry.HeaderType)
-	// the owner is taken from the state the record leads to: the cached acl takes the record in only
-	// when the consensus node sends it back, which can be after this call returns
+	// the owner the record leads to
 	var owner crypto.PubKey
 	afterValid := func(before, after *list.AclState) (err error) {
 		if owner, err = after.OwnerPubKey(); err != nil {
@@ -598,6 +596,9 @@ func (c *coordinator) MakeSpaceShareable(ctx context.Context, spaceId string) (e
 	}
 	if statusEntry.Identity != pubKey.Account() {
 		return coordinatorproto.ErrForbidden
+	}
+	if statusEntry.Status != spacestatus.SpaceStatusCreated {
+		return coordinatorproto.ErrSpaceIsDeleted
 	}
 	if statusEntry.IsShareable {
 		return nil

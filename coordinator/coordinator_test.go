@@ -82,6 +82,17 @@ func TestCoordinator_MakeSpaceShareable(t *testing.T) {
 		}, nil)
 		require.NoError(t, fx.MakeSpaceShareable(ctx, spaceId))
 	})
+	t.Run("in deletion", func(t *testing.T) {
+		fx := newFixture(t)
+		defer fx.finish(t)
+		fx.spaceStatus.EXPECT().Status(ctx, spaceId).Return(spacestatus.StatusEntry{
+			SpaceId:     spaceId,
+			Identity:    pubKey.Account(),
+			Status:      spacestatus.SpaceStatusDeletionPending,
+			IsShareable: true,
+		}, nil)
+		require.ErrorIs(t, fx.MakeSpaceShareable(ctx, spaceId), coordinatorproto.ErrSpaceIsDeleted)
+	})
 	t.Run("success", func(t *testing.T) {
 		fx := newFixture(t)
 		defer fx.finish(t)
@@ -284,7 +295,7 @@ func TestCoordinator_AclAddRecordOwner(t *testing.T) {
 		assert.Equal(t, list.AclPermissionsReader, permissionsOf(fx.aclOf(t, spaceId, owner), member))
 		assert.Equal(t, fx.consensus.log(spaceId)[2], added)
 	})
-	t.Run("the document takes the owner the record leads to before the network sends the record back", func(t *testing.T) {
+	t.Run("the document and the acl service take the owner the record leads to before the network sends the record back", func(t *testing.T) {
 		fx := newSpace(t)
 		fx.aclEventLog.EXPECT().AddLog(gomock.Any(), gomock.Any()).Return(nil)
 
@@ -302,12 +313,11 @@ func TestCoordinator_AclAddRecordOwner(t *testing.T) {
 				assert.Equal(t, fx.consensus.log(spaceId)[2].Id, recordId)
 				return "logId", nil
 			})
-		// the acl service has not seen the record yet when the call returns
 		changed, err := fx.AclAddRecord(accountCtx(t, owner.SignKey.GetPublic()), spaceId, payload)
 		require.NoError(t, err)
 		cachedOwner, err := fx.coordinator.acl.OwnerPubKey(context.Background(), spaceId)
 		require.NoError(t, err)
-		assert.True(t, cachedOwner.Equals(owner.SignKey.GetPublic()))
+		assert.True(t, cachedOwner.Equals(member.SignKey.GetPublic()))
 		assert.Equal(t, fx.consensus.log(spaceId)[2], changed)
 	})
 }
