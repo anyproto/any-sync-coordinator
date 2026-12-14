@@ -983,10 +983,10 @@ func (s *spaceStatus) ChangeOwner(ctx context.Context, spaceId, ownerId string) 
 
 func (s *spaceStatus) Init(a *app.App) (err error) {
 	s.db = a.MustComponent(db.CName).(db.Database)
-	s.spaces = s.db.Db().Collection(collName)
+	s.conf = a.MustComponent("config").(configProvider).GetSpaceStatus()
+	s.spaces = s.db.Db().Collection(s.conf.GetCollName())
 	s.childLocks = s.db.Db().Collection(childLocksCollName)
 	s.verifier = getChangeVerifier()
-	s.conf = a.MustComponent("config").(configProvider).GetSpaceStatus()
 	s.deletionPeriod = s.conf.GetDeletionPeriod()
 	s.deleter = getSpaceDeleter(s.conf.RunSeconds, s.deletionPeriod)
 	s.deletionLog = app.MustComponent[deletionlog.DeletionLog](a)
@@ -998,7 +998,7 @@ func (s *spaceStatus) Name() (name string) {
 }
 
 func (s *spaceStatus) Run(ctx context.Context) (err error) {
-	_ = s.spaces.Database().CreateCollection(ctx, collName)
+	_ = s.spaces.Database().CreateCollection(ctx, s.conf.GetCollName())
 	_ = s.spaces.Database().CreateCollection(ctx, childLocksCollName)
 	if _, err = s.spaces.Indexes().CreateMany(ctx, []mongo.IndexModel{
 		// serves the organizations of an owner

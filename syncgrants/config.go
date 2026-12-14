@@ -29,6 +29,7 @@ const (
 	PermFileWrite = "fileWrite"
 
 	defaultCollName         = "accountGrants"
+	defaultCohortCollName   = "accountGrantsCohort"
 	defaultMaxReceiptPeriod = 24 * time.Hour
 	defaultEmptyRetryAfter  = 6 * time.Hour
 	minEmptyRetryAfter      = 5 * time.Minute
@@ -44,6 +45,7 @@ const (
 type Config struct {
 	DefaultGrant       *DefaultGrantConfig `yaml:"defaultGrant"`
 	CollName           string              `yaml:"collName"`
+	CohortCollName     string              `yaml:"cohortCollName"`
 	Mode               string              `yaml:"mode"`
 	Providers          []ProviderConfig    `yaml:"providers"`
 	MaxReceiptPeriod   time.Duration       `yaml:"maxReceiptPeriod"`
@@ -61,6 +63,14 @@ func (c Config) EffectiveCollName() string {
 		return defaultCollName
 	}
 	return c.CollName
+}
+
+// EffectiveCohortCollName returns the MongoDB collection name for the frozen transition cohort.
+func (c Config) EffectiveCohortCollName() string {
+	if c.CohortCollName == "" {
+		return defaultCohortCollName
+	}
+	return c.CohortCollName
 }
 
 // EffectiveMode returns ModeOpen when Mode is empty or "open", and ModeGrants when "grants".

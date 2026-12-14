@@ -49,6 +49,12 @@ type getOptions struct {
 	identity   string
 }
 
+type cohortGrantOptions struct {
+	configPath string
+	validUntil string
+	ttl        time.Duration
+}
+
 type rowView struct {
 	Identity  string      `json:"identity"`
 	Source    string      `json:"source"`
@@ -87,7 +93,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if parsed.showHelp {
 			return nil
 		}
-		return errors.New("subcommand required: expected set or get")
+		return errors.New("subcommand required: expected set, get, or cohort")
 	}
 
 	switch parsed.rest[0] {
@@ -95,8 +101,10 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return runSet(ctx, parsed.configPath, parsed.rest[1:], out)
 	case "get":
 		return runGet(ctx, parsed.configPath, parsed.rest[1:], out)
+	case "cohort":
+		return runCohort(ctx, parsed.configPath, parsed.rest[1:], out)
 	default:
-		return fmt.Errorf("unknown subcommand %q: expected set or get", parsed.rest[0])
+		return fmt.Errorf("unknown subcommand %q: expected set, get, or cohort", parsed.rest[0])
 	}
 }
 
@@ -135,8 +143,12 @@ func parseGlobalArgs(args []string) (parsed globalArgs, err error) {
 func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "Usage: any-sync-grants [-c config.yml] <subcommand> [flags]")
 	fmt.Fprintln(out, "Subcommands:")
-	fmt.Fprintln(out, "  set   Set or clear admin sync grants for one or more identities")
-	fmt.Fprintln(out, "  get   Print stored grant rows for an identity")
+	fmt.Fprintln(out, "  set              Set or clear admin sync grants for one or more identities")
+	fmt.Fprintln(out, "  get              Print stored grant rows for an identity")
+	fmt.Fprintln(out, "  cohort snapshot  Freeze the live tech-account transition cohort")
+	fmt.Fprintln(out, "  cohort grant     Apply transition grants to the frozen cohort")
+	fmt.Fprintln(out, "  cohort apply     Freeze cohort if not frozen and apply transition grants")
+	fmt.Fprintln(out, "  cohort drop      Drop the frozen transition cohort collection")
 }
 
 func bootstrapStore(ctx context.Context, configPath string) (a *app.App, sg syncgrants.SyncGrants, err error) {
@@ -266,6 +278,143 @@ func runGet(ctx context.Context, defaultConf string, args []string, out io.Write
 	return enc.Encode(views)
 }
 
+func runCohort(ctx context.Context, defaultConf string, args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("cohort action required: expected snapshot, grant, apply, or drop")
+	}
+	switch args[0] {
+	case "snapshot":
+		return runCohortSnapshot(ctx, defaultConf, args[1:], out)
+	case "grant":
+		return runCohortGrantOnly(ctx, defaultConf, args[1:], out)
+	case "apply":
+		return runCohortApply(ctx, defaultConf, args[1:], out)
+	case "drop":
+		return runCohortDrop(ctx, defaultConf, args[1:], out)
+	default:
+		return fmt.Errorf("unknown cohort action %q: expected snapshot, grant, apply, or drop", args[0])
+	}
+}
+
+func runCohortSnapshot(ctx context.Context, defaultConf string, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("cohort snapshot", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var configPath string
+	fs.StringVar(&configPath, "c", defaultConf, "path to coordinator config file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+
+	a, sg, err := bootstrapStore(ctx, configPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = a.Close(ctx)
+	}()
+
+	res, err := sg.CohortSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	state := "frozen"
+	if res.AlreadyFrozen {
+		state = "already frozen"
+	}
+	fmt.Fprintf(out, "cohort snapshot %s (%d account(s))\n", state, res.Accounts)
+	return nil
+}
+
+func runCohortGrantOnly(ctx context.Context, defaultConf string, args []string, out io.Writer) error {
+	configPath, validUntil, err := parseCohortGrantArgs("cohort grant", defaultConf, args)
+	if err != nil {
+		return err
+	}
+	a, sg, err := bootstrapStore(ctx, configPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = a.Close(ctx)
+	}()
+	applied, err := sg.CohortGrant(ctx, validUntil)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "applied %s grants for %d cohort account(s)\n", syncgrants.SourceTransition, applied)
+	return nil
+}
+
+func runCohortApply(ctx context.Context, defaultConf string, args []string, out io.Writer) error {
+	configPath, validUntil, err := parseCohortGrantArgs("cohort apply", defaultConf, args)
+	if err != nil {
+		return err
+	}
+	a, sg, err := bootstrapStore(ctx, configPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = a.Close(ctx)
+	}()
+	applied, err := sg.CohortApply(ctx, validUntil)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "applied %s grants for %d cohort account(s)\n", syncgrants.SourceTransition, applied)
+	return nil
+}
+
+func parseCohortGrantArgs(name, defaultConf string, args []string) (configPath string, validUntil uint64, err error) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	opts := cohortGrantOptions{}
+	fs.StringVar(&opts.configPath, "c", defaultConf, "path to coordinator config file")
+	fs.StringVar(&opts.validUntil, "valid-until", "", "transition grant expiration as unix seconds or RFC3339")
+	fs.DurationVar(&opts.ttl, "ttl", 0, "transition grant duration from now (e.g. 2160h)")
+	if err = fs.Parse(args); err != nil {
+		return "", 0, err
+	}
+	if fs.NArg() > 0 {
+		return "", 0, fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	validUntil, err = parseValidUntil(opts.validUntil, opts.ttl, time.Now(), false)
+	if err != nil {
+		return "", 0, err
+	}
+	return opts.configPath, validUntil, nil
+}
+
+func runCohortDrop(ctx context.Context, defaultConf string, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("cohort drop", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var configPath string
+	fs.StringVar(&configPath, "c", defaultConf, "path to coordinator config file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+
+	a, sg, err := bootstrapStore(ctx, configPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = a.Close(ctx)
+	}()
+
+	if err = sg.CohortDrop(ctx); err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "dropped transition cohort")
+	return nil
+}
+
 func collectIdentities(single, filePath string) ([]string, error) {
 	seen := make(map[string]struct{})
 	var ids []string
@@ -320,7 +469,7 @@ func buildAdminGrants(opts setOptions, now time.Time) ([]*authproto.Grant, error
 		}
 		return nil, nil
 	}
-	validUntil, err := parseValidUntil(opts.validUntil, opts.ttl, now)
+	validUntil, err := parseValidUntil(opts.validUntil, opts.ttl, now, true)
 	if err != nil {
 		return nil, err
 	}
@@ -357,12 +506,15 @@ func buildAdminGrants(opts setOptions, now time.Time) ([]*authproto.Grant, error
 	return []*authproto.Grant{g}, nil
 }
 
-func parseValidUntil(validUntilFlag string, ttlFlag time.Duration, now time.Time) (uint64, error) {
+func parseValidUntil(validUntilFlag string, ttlFlag time.Duration, now time.Time, allowClear bool) (uint64, error) {
 	if validUntilFlag != "" && ttlFlag != 0 {
 		return 0, errors.New("cannot combine --valid-until and --ttl")
 	}
 	if validUntilFlag == "" && ttlFlag == 0 {
-		return 0, errors.New("either --valid-until, --ttl, or --clear is required")
+		if allowClear {
+			return 0, errors.New("either --valid-until, --ttl, or --clear is required")
+		}
+		return 0, errors.New("either --valid-until or --ttl is required")
 	}
 	if ttlFlag != 0 {
 		if ttlFlag <= 0 {

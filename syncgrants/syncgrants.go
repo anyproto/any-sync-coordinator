@@ -24,6 +24,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/anyproto/any-sync-coordinator/db"
+	"github.com/anyproto/any-sync-coordinator/spacestatus"
 )
 
 // CName is the component name of the sync grants store.
@@ -54,6 +55,10 @@ type SyncGrants interface {
 	StoredRevision(ctx context.Context, identity, source string) (revision uint64, err error)
 	IssueReceipt(ctx context.Context, networkKey crypto.PrivKey, accountPubKey crypto.PubKey) (resp *coordinatorproto.GetSyncReceiptResponse, err error)
 	CheckWrite(ctx context.Context, identity, spaceId, op string) error
+	CohortSnapshot(ctx context.Context) (res CohortSnapshotResult, err error)
+	CohortGrant(ctx context.Context, validUntil uint64) (applied int, err error)
+	CohortApply(ctx context.Context, validUntil uint64) (applied int, err error)
+	CohortDrop(ctx context.Context) error
 }
 
 // New creates a new SyncGrants component.
@@ -67,6 +72,10 @@ type configProvider interface {
 	GetSyncGrants() Config
 }
 
+type spaceStatusConfigProvider interface {
+	GetSpaceStatus() spacestatus.Config
+}
+
 type syncGrants struct {
 	enforcedGauge    prometheus.Gauge
 	metric           metric.Metric
@@ -74,15 +83,19 @@ type syncGrants struct {
 	limiterCache     ocache.OCache
 	db               db.Database
 	providerSources  map[string][]string
+	now              func() time.Time
 	modeGauge        *prometheus.GaugeVec
+	cohortColl       *mongo.Collection
 	receiptsTotal    *prometheus.CounterVec
 	wouldDenyTotal   *prometheus.CounterVec
 	deniedTotal      *prometheus.CounterVec
 	coll             *mongo.Collection
 	signSem          chan struct{}
-	now              func() time.Time
-	mode             string
+	spacesColl       *mongo.Collection
 	collName         string
+	cohortCollName   string
+	spacesCollName   string
+	mode             string
 	conf             Config
 	maxReceiptPeriod time.Duration
 	emptyRetryAfter  time.Duration
@@ -97,7 +110,8 @@ func (s *syncGrants) Name() string {
 
 func (s *syncGrants) Init(a *app.App) error {
 	s.db = a.MustComponent(db.CName).(db.Database)
-	s.conf = a.MustComponent("config").(configProvider).GetSyncGrants()
+	cfgComp := a.MustComponent("config")
+	s.conf = cfgComp.(configProvider).GetSyncGrants()
 	if err := s.conf.Validate(); err != nil {
 		return err
 	}
@@ -105,6 +119,14 @@ func (s *syncGrants) Init(a *app.App) error {
 		s.metric = comp.(metric.Metric)
 	}
 	s.collName = s.conf.EffectiveCollName()
+	s.cohortCollName = s.conf.EffectiveCohortCollName()
+	s.spacesCollName = spacestatus.DefaultSpacesCollName
+	if spCfg, ok := cfgComp.(spaceStatusConfigProvider); ok {
+		s.spacesCollName = spCfg.GetSpaceStatus().GetCollName()
+	}
+	if ss, err := app.GetComponent[spacestatus.SpaceStatus](a); err == nil && ss != nil {
+		ss.RegisterSpaceRemoveHook(s.removeSpaceTx)
+	}
 	s.mode = s.conf.EffectiveMode()
 	s.maxReceiptPeriod = s.conf.EffectiveMaxReceiptPeriod()
 	s.emptyRetryAfter = s.conf.EffectiveEmptyRetryAfter()
@@ -131,6 +153,8 @@ func (s *syncGrants) Init(a *app.App) error {
 
 	if s.db.Db() != nil {
 		s.coll = s.db.Db().Collection(s.collName)
+		s.cohortColl = s.db.Db().Collection(s.cohortCollName)
+		s.spacesColl = s.db.Db().Collection(s.spacesCollName)
 	}
 	if len(s.conf.Providers) > 0 {
 		s.providerSources = make(map[string][]string)
