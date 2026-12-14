@@ -9,12 +9,14 @@ import (
 	"github.com/anyproto/any-sync/acl"
 	"github.com/anyproto/any-sync/acl/mock_acl"
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/pool/mock_pool"
+	"github.com/anyproto/any-sync/net/rpc/limiter/limiterproto"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/nodeconf/mock_nodeconf"
@@ -215,5 +217,96 @@ func TestRpcHandler_AccountGrantsSet(t *testing.T) {
 		assert.Equal(t, uint64(100), resp.Results[0].StoredRevision)
 		assert.Equal(t, coordinatorproto.AccountGrantsStatus_GrantsInvalid, resp.Results[1].Status)
 		assert.Zero(t, resp.Results[1].StoredRevision)
+	})
+}
+
+func TestRpcHandler_GetSyncReceipt(t *testing.T) {
+	t.Run("open mode signs valid receipt with zero coordLog writes", func(t *testing.T) {
+		fx := newGrantsFixture(t, syncgrants.Config{
+			Mode:     syncgrants.ModeOpen,
+			Enforced: false,
+		})
+		caller := newAccount(t)
+		callerCtx := accountCtx(t, caller.SignKey.GetPublic())
+
+		// Missing identity fails cleanly.
+		_, err := fx.drpcHandler.GetSyncReceipt(context.Background(), &coordinatorproto.GetSyncReceiptRequest{})
+		require.Error(t, err)
+
+		// fx.coordLog and fx.aclEventLog have zero expectations: any log write would fail gomock.
+		resp, err := fx.drpcHandler.GetSyncReceipt(callerCtx, &coordinatorproto.GetSyncReceiptRequest{})
+		require.NoError(t, err)
+		assert.False(t, resp.Enforced)
+		assert.Zero(t, resp.RetryAfter)
+
+		networkId := fx.account.SignKey.GetPublic().Network()
+		payload, err := auth.VerifyReceipt(networkId, resp.Receipt)
+		require.NoError(t, err)
+		require.Len(t, payload.Grants, 1)
+		assert.True(t, payload.Grants[0].GetAllSpaces())
+	})
+
+	t.Run("grants mode invalidates cached receipt on AccountGrantsSet and enforces rate limit", func(t *testing.T) {
+		fx := newGrantsFixture(t, syncgrants.Config{
+			Mode:         syncgrants.ModeGrants,
+			Enforced:     true,
+			ReceiptRate:  0.01,
+			ReceiptBurst: 4,
+		})
+		const ppPeer = "pp.peer"
+		ppCtx := peer.CtxWithPeerId(context.Background(), ppPeer)
+		fx.nodeConf.EXPECT().NodeTypes(ppPeer).Return([]nodeconf.NodeType{nodeconf.NodeTypePaymentProcessingNode}).AnyTimes()
+
+		caller := newAccount(t)
+		callerPub := caller.SignKey.GetPublic()
+		callerCtx := accountCtx(t, callerPub)
+		networkId := fx.account.SignKey.GetPublic().Network()
+
+		// 1. Empty receipt initially.
+		r1, err := fx.drpcHandler.GetSyncReceipt(callerCtx, &coordinatorproto.GetSyncReceiptRequest{})
+		require.NoError(t, err)
+		assert.True(t, r1.Enforced)
+		assert.Equal(t, uint32(21600), r1.RetryAfter)
+		p1, err := auth.VerifyReceipt(networkId, r1.Receipt)
+		require.NoError(t, err)
+		assert.Empty(t, p1.Grants)
+
+		// 2. Cached hit before AccountGrantsSet.
+		r2, err := fx.drpcHandler.GetSyncReceipt(callerCtx, &coordinatorproto.GetSyncReceiptRequest{})
+		require.NoError(t, err)
+		assert.Equal(t, r1.Receipt, r2.Receipt)
+
+		// 3. AccountGrantsSet over RPC immediately invalidates cached receipt.
+		exp := uint64(time.Now().Add(2 * time.Hour).Unix())
+		setResp, err := fx.drpcHandler.AccountGrantsSet(ppCtx, &coordinatorproto.AccountGrantsSetRequest{
+			Entries: []*coordinatorproto.AccountGrantsEntry{{
+				Identity: callerPub.Account(),
+				Source:   syncgrants.SourcePP,
+				Revision: 1,
+				Grants: []*authproto.Grant{{
+					Perms:      []authproto.Permission{authproto.Permission_SyncWrite, authproto.Permission_FileWrite},
+					ValidUntil: exp,
+					Scope:      &authproto.Grant_AllSpaces{AllSpaces: true},
+				}},
+			}},
+		})
+		require.NoError(t, err)
+		require.Len(t, setResp.Results, 1)
+		assert.Equal(t, coordinatorproto.AccountGrantsStatus_GrantsApplied, setResp.Results[0].Status)
+
+		// 4. Next GetSyncReceipt immediately returns the newly granted receipt (not the cached empty one).
+		r3, err := fx.drpcHandler.GetSyncReceipt(callerCtx, &coordinatorproto.GetSyncReceiptRequest{})
+		require.NoError(t, err)
+		assert.Zero(t, r3.RetryAfter)
+		p3, err := auth.VerifyReceipt(networkId, r3.Receipt)
+		require.NoError(t, err)
+		require.Len(t, p3.Grants, 1)
+		assert.Equal(t, exp, p3.Grants[0].ValidUntil)
+
+		// 5. Consume 4th burst token, then 5th request hits ErrLimitExceeded.
+		_, err = fx.drpcHandler.GetSyncReceipt(callerCtx, &coordinatorproto.GetSyncReceiptRequest{})
+		require.NoError(t, err)
+		_, err = fx.drpcHandler.GetSyncReceipt(callerCtx, &coordinatorproto.GetSyncReceiptRequest{})
+		require.ErrorIs(t, err, limiterproto.ErrLimitExceeded)
 	})
 }

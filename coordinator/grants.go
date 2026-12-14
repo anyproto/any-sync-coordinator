@@ -32,3 +32,12 @@ func (c *coordinator) AccountGrantsSet(ctx context.Context, req *coordinatorprot
 		Results: results,
 	}, nil
 }
+
+// GetSyncReceipt returns a signed sync receipt reflecting the calling account's effective grants.
+func (c *coordinator) GetSyncReceipt(ctx context.Context) (resp *coordinatorproto.GetSyncReceiptResponse, err error) {
+	accountPubKey, err := peer.CtxPubKey(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.syncGrants.IssueReceipt(ctx, c.account.SignKey, accountPubKey)
+}

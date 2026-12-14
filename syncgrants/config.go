@@ -2,6 +2,7 @@ package syncgrants
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -34,18 +35,24 @@ const (
 	maxEmptyRetryAfter      = 24 * time.Hour
 	defaultReceiptCacheTTL  = 30 * time.Second
 	maxReceiptCacheTTL      = time.Minute
+	defaultReceiptRate      = 1.0
+	defaultReceiptBurst     = 10
+	defaultLimiterTTL       = 2 * time.Minute
 )
 
 // Config configures the coordinator sync grants store and enforcement behavior.
 type Config struct {
-	DefaultGrant     *DefaultGrantConfig `yaml:"defaultGrant"`
-	CollName         string              `yaml:"collName"`
-	Mode             string              `yaml:"mode"`
-	Providers        []ProviderConfig    `yaml:"providers"`
-	MaxReceiptPeriod time.Duration       `yaml:"maxReceiptPeriod"`
-	EmptyRetryAfter  time.Duration       `yaml:"emptyRetryAfter"`
-	ReceiptCacheTTL  time.Duration       `yaml:"receiptCacheTTL"`
-	Enforced         bool                `yaml:"enforced"`
+	DefaultGrant       *DefaultGrantConfig `yaml:"defaultGrant"`
+	CollName           string              `yaml:"collName"`
+	Mode               string              `yaml:"mode"`
+	Providers          []ProviderConfig    `yaml:"providers"`
+	MaxReceiptPeriod   time.Duration       `yaml:"maxReceiptPeriod"`
+	EmptyRetryAfter    time.Duration       `yaml:"emptyRetryAfter"`
+	ReceiptCacheTTL    time.Duration       `yaml:"receiptCacheTTL"`
+	ReceiptRate        float64             `yaml:"receiptRate"`
+	ReceiptBurst       int                 `yaml:"receiptBurst"`
+	MaxSignConcurrency int                 `yaml:"maxSignConcurrency"`
+	Enforced           bool                `yaml:"enforced"`
 }
 
 // EffectiveCollName returns the MongoDB collection name for stored account grants.
@@ -97,6 +104,30 @@ func (c Config) EffectiveReceiptCacheTTL() time.Duration {
 	return c.ReceiptCacheTTL
 }
 
+// EffectiveReceiptRate returns the per-account receipt request rate in tokens per second, defaulting to 1.0.
+func (c Config) EffectiveReceiptRate() float64 {
+	if c.ReceiptRate == 0 {
+		return defaultReceiptRate
+	}
+	return c.ReceiptRate
+}
+
+// EffectiveReceiptBurst returns the per-account receipt request burst size, defaulting to 10.
+func (c Config) EffectiveReceiptBurst() int {
+	if c.ReceiptBurst == 0 {
+		return defaultReceiptBurst
+	}
+	return c.ReceiptBurst
+}
+
+// EffectiveMaxSignConcurrency returns the maximum concurrent receipt signing operations.
+func (c Config) EffectiveMaxSignConcurrency() int {
+	if c.MaxSignConcurrency > 0 {
+		return c.MaxSignConcurrency
+	}
+	return max(4, runtime.GOMAXPROCS(0)*2)
+}
+
 // Validate checks configuration values so invalid modes, reserved sources, or malformed defaults fail closed.
 func (c Config) Validate() error {
 	switch c.Mode {
@@ -115,6 +146,15 @@ func (c Config) Validate() error {
 	}
 	if c.ReceiptCacheTTL < 0 {
 		return fmt.Errorf("invalid syncGrants.receiptCacheTTL %v: must be >= 0", c.ReceiptCacheTTL)
+	}
+	if c.ReceiptRate < 0 {
+		return fmt.Errorf("invalid syncGrants.receiptRate %v: must be >= 0", c.ReceiptRate)
+	}
+	if c.ReceiptBurst < 0 {
+		return fmt.Errorf("invalid syncGrants.receiptBurst %d: must be >= 0", c.ReceiptBurst)
+	}
+	if c.MaxSignConcurrency < 0 {
+		return fmt.Errorf("invalid syncGrants.maxSignConcurrency %d: must be >= 0", c.MaxSignConcurrency)
 	}
 	if c.DefaultGrant != nil {
 		if err := c.DefaultGrant.Validate(); err != nil {

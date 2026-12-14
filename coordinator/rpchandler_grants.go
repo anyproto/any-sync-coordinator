@@ -36,5 +36,5 @@ func (r *rpcHandler) GetSyncReceipt(ctx context.Context, _ *coordinatorproto.Get
 			zap.Error(err),
 		)
 	}()
-	return nil, coordinatorproto.ErrUnexpected
+	return r.c.GetSyncReceipt(ctx)
 }
