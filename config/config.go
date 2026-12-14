@@ -17,6 +17,7 @@ import (
 	"github.com/anyproto/any-sync-coordinator/db"
 	"github.com/anyproto/any-sync-coordinator/inbox"
 	"github.com/anyproto/any-sync-coordinator/spacestatus"
+	"github.com/anyproto/any-sync-coordinator/syncgrants"
 )
 
 const CName = "config"
@@ -47,6 +48,7 @@ type Config struct {
 	Quic                     quic.Config              `yaml:"quic"`
 	AccountLimits            accountlimit.SpaceLimits `yaml:"defaultLimits"`
 	Secure                   secureservice.Config     `yaml:"secure"`
+	SyncGrants               syncgrants.Config        `yaml:"syncGrants"`
 }
 
 func (c Config) Init(a *app.App) (err error) {
@@ -107,4 +109,9 @@ func (c Config) GetAccountLimit() accountlimit.SpaceLimits {
 
 func (c Config) GetSecureService() secureservice.Config {
 	return c.Secure
+}
+
+// GetSyncGrants returns the sync grant store configuration.
+func (c Config) GetSyncGrants() syncgrants.Config {
+	return c.SyncGrants
 }

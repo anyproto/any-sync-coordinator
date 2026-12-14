@@ -47,6 +47,8 @@ import (
 	"github.com/anyproto/any-sync-coordinator/spacestatus/mock_spacestatus"
 	"github.com/anyproto/any-sync-coordinator/subscribe"
 	"github.com/anyproto/any-sync-coordinator/subscribe/mock_subscribe"
+	"github.com/anyproto/any-sync-coordinator/syncgrants"
+	"github.com/anyproto/any-sync-coordinator/syncgrants/mock_syncgrants"
 )
 
 var ctx = context.Background()
@@ -619,6 +621,7 @@ func buildFixture(t *testing.T, consensus *testConsensus) *fixture {
 		fileUsage:    mock_fileusage.NewMockFileUsage(ctrl),
 		pool:         mock_pool.NewMockService(ctrl),
 		inviteStore:  mock_invitestore.NewMockInviteStore(ctrl),
+		syncGrants:   mock_syncgrants.NewMockSyncGrants(ctrl),
 		consensus:    consensus,
 		a:            new(app.App),
 		ctrl:         ctrl,
@@ -641,6 +644,7 @@ func buildFixture(t *testing.T, consensus *testConsensus) *fixture {
 	anymock.ExpectComp(fx.aclEventLog.EXPECT(), acleventlog.CName)
 	anymock.ExpectComp(fx.pool.EXPECT(), pool.CName)
 	anymock.ExpectComp(fx.inviteStore.EXPECT(), invitestore.CName)
+	anymock.ExpectComp(fx.syncGrants.EXPECT(), syncgrants.CName)
 
 	fx.a.Register(fx.coordinator).
 		Register(fx.nodeConf).
@@ -657,6 +661,7 @@ func buildFixture(t *testing.T, consensus *testConsensus) *fixture {
 		Register(fx.fileUsage).
 		Register(fx.pool).
 		Register(fx.inviteStore).
+		Register(fx.syncGrants).
 		Register(rpctest.NewTestServer())
 	if consensus == nil {
 		fx.a.Register(fx.acl)
@@ -684,6 +689,7 @@ type fixture struct {
 	fileUsage    *mock_fileusage.MockFileUsage
 	pool         *mock_pool.MockService
 	inviteStore  *mock_invitestore.MockInviteStore
+	syncGrants   *mock_syncgrants.MockSyncGrants
 	// consensus is set when the coordinator runs with the real acl service
 	consensus *testConsensus
 }

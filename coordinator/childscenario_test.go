@@ -52,6 +52,7 @@ import (
 	"github.com/anyproto/any-sync-coordinator/spacestatus"
 	"github.com/anyproto/any-sync-coordinator/subscribe"
 	"github.com/anyproto/any-sync-coordinator/subscribe/mock_subscribe"
+	"github.com/anyproto/any-sync-coordinator/syncgrants"
 )
 
 // The scenarios below run child spaces through the rpc handlers of a coordinator whose space status,
@@ -131,6 +132,7 @@ func newNetwork(t *testing.T, limits accountlimit.SpaceLimits) *network {
 		Register(fileUsage).
 		Register(peerPool).
 		Register(inviteStore).
+		Register(syncgrants.New()).
 		Register(rpctest.NewTestServer()).
 		Register(acl.New()).
 		Register(n.consensus)

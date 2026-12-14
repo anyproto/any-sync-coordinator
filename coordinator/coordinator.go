@@ -39,6 +39,7 @@ import (
 	"github.com/anyproto/any-sync-coordinator/invitestore"
 	"github.com/anyproto/any-sync-coordinator/spacestatus"
 	"github.com/anyproto/any-sync-coordinator/subscribe"
+	"github.com/anyproto/any-sync-coordinator/syncgrants"
 )
 
 var (
@@ -83,6 +84,7 @@ type coordinator struct {
 	drpcHandler    *rpcHandler
 	pool           pool.Service
 	inviteStore    invitestore.InviteStore
+	syncGrants     syncgrants.SyncGrants
 
 	// unboundInviteUploads counts invite files pushed by clients that predate the binding.
 	// Those files are never collected; the counter tells us when it is safe to require it.
@@ -106,6 +108,7 @@ func (c *coordinator) Init(a *app.App) (err error) {
 	c.aclEventLog = app.MustComponent[acleventlog.AclEventLog](a)
 	c.pool = a.MustComponent(pool.CName).(pool.Service)
 	c.inviteStore = app.MustComponent[invitestore.InviteStore](a)
+	c.syncGrants = app.MustComponent[syncgrants.SyncGrants](a)
 	c.unboundInviteUploads = prometheus.NewCounter(prometheus.CounterOpts{
 		Namespace: "coordinator",
 		Subsystem: "invite",

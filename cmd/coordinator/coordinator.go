@@ -41,6 +41,7 @@ import (
 	"github.com/anyproto/any-sync-coordinator/nodeconfsource"
 	"github.com/anyproto/any-sync-coordinator/spacestatus"
 	"github.com/anyproto/any-sync-coordinator/subscribe"
+	"github.com/anyproto/any-sync-coordinator/syncgrants"
 
 	// import this to keep govvv in go.mod on mod tidy
 	_ "github.com/ahmetb/govvv/integration-test/app-different-package/mypkg"
@@ -134,6 +135,7 @@ func Bootstrap(a *app.App) {
 		Register(fileusage.New()).
 		Register(identityrepo.New()).
 		Register(invitestore.New()).
+		Register(syncgrants.New()).
 		Register(coordinator.New()).
 		Register(yamux.New()).
 		Register(quic.New())
