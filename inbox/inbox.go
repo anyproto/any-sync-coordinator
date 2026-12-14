@@ -98,6 +98,10 @@ func verifyInboxMessageSignature(ctx context.Context, msg *InboxMessage) (err er
 		err = fmt.Errorf("%w, failed to get pub key from ctx", coordinatorproto.ErrUnexpected)
 		return
 	}
+	if msg == nil {
+		err = fmt.Errorf("%w, empty inbox message", coordinatorproto.ErrInboxMessageVerifyFailed)
+		return
+	}
 
 	verified, err := accountPubKey.Verify(msg.Packet.Payload.Body, msg.Packet.SenderSignature)
 	if err != nil {

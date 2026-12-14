@@ -33,6 +33,7 @@ import (
 	"github.com/anyproto/any-sync/coordinator/subscribeclient"
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/testutil/accounttest"
 	"github.com/anyproto/any-sync/testutil/anymock"
@@ -41,6 +42,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.uber.org/mock/gomock"
+	"storj.io/drpc"
 )
 
 type fixtureServer struct {
@@ -297,6 +299,25 @@ func TestInbox_Notifications(t *testing.T) {
 			return
 		case <-time.After(3 * time.Second):
 			t.Fatal("Receive callback was not triggered in time")
+		}
+	})
+
+	t.Run("empty InboxAddMessageRequest does not crash server", func(t *testing.T) {
+		p, err := fxC.tp.Get(ctx, "peer")
+		require.NoError(t, err)
+		for name, req := range map[string]*coordinatorproto.InboxAddMessageRequest{
+			"empty request": {},
+			"nil packet":    {Message: &coordinatorproto.InboxMessage{}},
+			"nil payload":   {Message: &coordinatorproto.InboxMessage{Packet: &coordinatorproto.InboxPacket{}}},
+		} {
+			t.Run(name, func(t *testing.T) {
+				err := p.DoDrpc(ctx, func(conn drpc.Conn) error {
+					cl := coordinatorproto.NewDRPCCoordinatorClient(conn)
+					_, err := cl.InboxAddMessage(ctx, req)
+					return rpcerr.Unwrap(err)
+				})
+				require.ErrorIs(t, err, coordinatorproto.ErrInboxMessageVerifyFailed)
+			})
 		}
 	})
 

@@ -60,9 +60,12 @@ type InboxPayload struct {
 }
 
 func InboxMessageFromRequest(ctx context.Context, in *coordinatorproto.InboxAddMessageRequest) (message *InboxMessage) {
+	if in.GetMessage().GetPacket().GetPayload() == nil {
+		return nil
+	}
 	accountPubKey, err := peer.CtxPubKey(ctx)
 	if err != nil {
-		return
+		return nil
 	}
 
 	message = &InboxMessage{
@@ -83,6 +86,9 @@ func InboxMessageFromRequest(ctx context.Context, in *coordinatorproto.InboxAddM
 }
 
 func InboxMessageToResponse(msg *InboxMessage) *coordinatorproto.InboxMessage {
+	if msg == nil {
+		return nil
+	}
 	return &coordinatorproto.InboxMessage{
 		Id:         msg.Id.Hex(),
 		PacketType: coordinatorproto.InboxPacketType(msg.PacketType),
