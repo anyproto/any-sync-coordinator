@@ -67,6 +67,9 @@ defaultLimits:
   spaceMembersRead: 1000
   spaceMembersWrite: 100
   sharedSpacesLimit: 10
+  # child spaces of all the spaces an account owns, for an account without
+  # an accountLimit document; 0 or no key allows none
+  childSpacesLimit: 0
   # files-v2 account storage pool for identities without an explicit
   # accountLimit document; must be non-zero on networks with fileV2 nodes
   fileStorageLimitBytes: 1073741824

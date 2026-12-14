@@ -2,7 +2,9 @@ package spacestatus
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -13,7 +15,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/bsoncodec"
+	"go.mongodb.org/mongo-driver/bson/bsonrw"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"github.com/anyproto/any-sync-coordinator/db"
 	"github.com/anyproto/any-sync-coordinator/deletionlog"
@@ -653,7 +658,47 @@ func TestSpaceStatus_SpaceDelete(t *testing.T) {
 		})
 		require.Error(t, err)
 	})
+	t.Run("an error of the database is not an answer about the space", func(t *testing.T) {
+		deletion := SpaceDeletion{
+			DeletionPayload: marshalled,
+			DeletionPeriod:  time.Hour,
+			AccountInfo:     AccountInfo{Identity: identity},
+			SpaceId:         spaceId,
+		}
+		newSpace := func(t *testing.T) (*fixture, *spaceStatus) {
+			fx := newFixture(t, 1, 0)
+			fx.Run()
+			t.Cleanup(func() { fx.Finish(t) })
+			require.NoError(t, fx.NewStatus(ctx, spaceId, identity, SpaceTypeRegular, "", false))
+			return fx, fx.SpaceStatus.(*spaceStatus)
+		}
+		t.Run("the document of the space cannot be read", func(t *testing.T) {
+			fx, s := newSpace(t)
+			_, err := s.spaces.UpdateByID(ctx, spaceId, bson.M{"$set": bson.M{"isShareable": "not a bool"}})
+			require.NoError(t, err)
 
+			_, err = fx.SpaceDelete(ctx, deletion)
+			require.ErrorIs(t, err, coordinatorproto.ErrUnexpected)
+		})
+		t.Run("the status cannot be written", func(t *testing.T) {
+			fx, s := newSpace(t)
+			// the update fails before it reaches the database, and the space is read after it
+			writeErr := errors.New("failed to encode")
+			registry := bson.NewRegistry()
+			registry.RegisterTypeEncoder(reflect.TypeOf(coordinatorproto.DeletionPayloadType_Confirm), bsoncodec.ValueEncoderFunc(
+				func(bsoncodec.EncodeContext, bsonrw.ValueWriter, reflect.Value) error { return writeErr },
+			))
+			s.spaces = s.spaces.Database().Client().
+				Database(s.spaces.Database().Name(), options.Database().SetRegistry(registry)).
+				Collection(collName)
+
+			_, err := fx.SpaceDelete(ctx, deletion)
+			require.ErrorIs(t, err, coordinatorproto.ErrUnexpected)
+			entry, err := fx.Status(ctx, spaceId)
+			require.NoError(t, err)
+			assert.Equal(t, SpaceStatusCreated, entry.Status)
+		})
+	})
 }
 
 func TestSpaceStatus_AccountDelete(t *testing.T) {
@@ -1087,6 +1132,7 @@ func (fx *fixture) Finish(t *testing.T) {
 	if fx.deleteColl {
 		coll := fx.SpaceStatus.(*spaceStatus).spaces
 		t.Log(coll.Drop(ctx))
+		require.NoError(t, fx.SpaceStatus.(*spaceStatus).childLocks.Drop(ctx))
 	}
 	assert.NoError(t, fx.a.Close(ctx))
 }
