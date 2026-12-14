@@ -88,6 +88,13 @@ func TestInboxMessageFromRequest_NilGuards(t *testing.T) {
 		})
 	}
 	assert.Nil(t, InboxMessageToResponse(nil))
+	assert.Equal(t, "Default", InboxPacketTypeDefault.String())
+	assert.Equal(t, "Unknown", InboxPacketType(-1).String())
+	assert.Equal(t, "Unknown", InboxPacketType(99).String())
+	assert.Equal(t, "Ed25519", InboxKeyTypeEd25519.String())
+	assert.Equal(t, "Unknown", InboxKeyType(99).String())
+	assert.Equal(t, "RegularInvite", InboxPayloadTypeRegularInvite.String())
+	assert.Equal(t, "Unknown", InboxPayloadType(99).String())
 }
 
 func TestInbox_AddMessage(t *testing.T) {
