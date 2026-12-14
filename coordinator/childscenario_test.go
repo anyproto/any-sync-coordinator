@@ -228,6 +228,25 @@ func (n *network) makeShareable(account *accountdata.AccountKeys, spaceId string
 	return err
 }
 
+// makeUnshareable asks the coordinator to make the space unshareable, at the head of its acl
+func (n *network) makeUnshareable(account *accountdata.AccountKeys, spaceId string) error {
+	records := n.consensus.log(spaceId)
+	_, err := n.c.drpcHandler.SpaceMakeUnshareable(n.ctx(account), &coordinatorproto.SpaceMakeUnshareableRequest{
+		SpaceId: spaceId,
+		AclHead: records[len(records)-1].Id,
+	})
+	return err
+}
+
+// unshared tells whether the event log of the owner holds the space as made unshareable
+func (n *network) unshared(owner *accountdata.AccountKeys, spaceId string) bool {
+	events, _, err := n.c.aclEventLog.GetAfter(context.Background(), accountOf(owner), "", 0)
+	require.NoError(n.t, err)
+	return slices.ContainsFunc(events, func(event acleventlog.AclEventLogEntry) bool {
+		return event.SpaceId == spaceId && event.EntryType == acleventlog.EntryTypeSpaceUnshared
+	})
+}
+
 // newShared creates a top-level space of the type for the owner and shares it
 func (n *network) newShared(owner *accountdata.AccountKeys, spaceType string) space {
 	s := newSpace(n.t, owner, spaceType, "")

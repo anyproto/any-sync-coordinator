@@ -660,6 +660,10 @@ func (c *coordinator) MakeSpaceUnshareable(ctx context.Context, spaceId, aclHead
 	if statusEntry.Identity != pubKey.Account() {
 		return coordinatorproto.ErrForbidden
 	}
+	// a child space stays shareable for its lifetime
+	if statusEntry.ParentSpaceId != "" {
+		return coordinatorproto.ErrForbidden
+	}
 	if !statusEntry.IsShareable {
 		return nil
 	}

@@ -707,3 +707,41 @@ func TestChildScenario_AclRoot(t *testing.T) {
 		}
 	})
 }
+
+// A child space is shareable from its sign to its deletion: its owner does not make it unshareable,
+// also with nobody else in it. A top-level space with nobody else in it is made unshareable.
+func TestChildScenario_ChildStaysShareable(t *testing.T) {
+	n := newNetwork(t, roomyLimits)
+	o := n.newOrg()
+	refused := func(t *testing.T, child space) {
+		require.ErrorIs(t, n.makeUnshareable(o.writer, child.id), coordinatorproto.ErrForbidden)
+		assert.True(t, n.status(child.id).IsShareable)
+		assert.False(t, n.unshared(o.writer, child.id))
+	}
+
+	t.Run("a child that has only its owner", func(t *testing.T) {
+		refused(t, n.mustCreateChild(o.writer, o.parent.id))
+	})
+	t.Run("a child whose last other member is removed and whose read key is yet to change", func(t *testing.T) {
+		child := n.mustCreateChild(o.writer, o.parent.id)
+		require.NoError(t, n.add(child.id, o.writer, list.AclPermissionsReader, o.reader))
+		require.NoError(t, n.removeKeyless(child.id, o.admin, o.reader))
+		require.True(t, n.rotationPending(child.id))
+
+		refused(t, child)
+		require.NoError(t, n.rotate(child.id, o.writer))
+		assert.False(t, n.rotationPending(child.id))
+	})
+	t.Run("a space and an organization that have only their owner are made unshareable", func(t *testing.T) {
+		owner := newAccount(t)
+		for name, s := range map[string]space{
+			"a space":         n.newSharedSpace(owner),
+			"an organization": n.newOrganization(owner),
+		} {
+			require.True(t, n.status(s.id).IsShareable, name)
+			require.NoError(t, n.makeUnshareable(owner, s.id), name)
+			assert.False(t, n.status(s.id).IsShareable, name)
+			assert.True(t, n.unshared(owner, s.id), name)
+		}
+	})
+}

@@ -150,6 +150,20 @@ func TestCoordinator_MakeSpaceUnshareable(t *testing.T) {
 		}, nil)
 		require.NoError(t, fx.MakeSpaceUnshareable(ctx, spaceId, headId))
 	})
+	t.Run("a child space is refused to its owner, whatever its document says", func(t *testing.T) {
+		for name, shareable := range map[string]bool{"shareable": true, "not shareable": false} {
+			// the fixture takes no read of the acl, no write of the document and no event log entry
+			fx := newFixture(t)
+			fx.spaceStatus.EXPECT().Status(ctx, spaceId).Return(spacestatus.StatusEntry{
+				SpaceId:       spaceId,
+				Identity:      pubKey.Account(),
+				IsShareable:   shareable,
+				ParentSpaceId: "parent.id",
+			}, nil)
+			require.ErrorIs(t, fx.MakeSpaceUnshareable(ctx, spaceId, headId), coordinatorproto.ErrForbidden, name)
+			fx.finish(t)
+		}
+	})
 	t.Run("no record", func(t *testing.T) {
 		fx := newFixture(t)
 		defer fx.finish(t)
