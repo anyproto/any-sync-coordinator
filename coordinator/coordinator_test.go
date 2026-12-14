@@ -645,6 +645,8 @@ func buildFixture(t *testing.T, consensus *testConsensus) *fixture {
 	anymock.ExpectComp(fx.pool.EXPECT(), pool.CName)
 	anymock.ExpectComp(fx.inviteStore.EXPECT(), invitestore.CName)
 	anymock.ExpectComp(fx.syncGrants.EXPECT(), syncgrants.CName)
+	fx.syncGrants.EXPECT().Mode().Return(syncgrants.ModeOpen).AnyTimes()
+	fx.syncGrants.EXPECT().CheckWrite(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 
 	fx.a.Register(fx.coordinator).
 		Register(fx.nodeConf).

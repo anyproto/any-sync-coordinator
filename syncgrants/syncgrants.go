@@ -53,6 +53,7 @@ type SyncGrants interface {
 	Get(ctx context.Context, identity string) (rows []StoredGrants, err error)
 	StoredRevision(ctx context.Context, identity, source string) (revision uint64, err error)
 	IssueReceipt(ctx context.Context, networkKey crypto.PrivKey, accountPubKey crypto.PubKey) (resp *coordinatorproto.GetSyncReceiptResponse, err error)
+	CheckWrite(ctx context.Context, identity, spaceId, op string) error
 }
 
 // New creates a new SyncGrants component.
@@ -75,6 +76,8 @@ type syncGrants struct {
 	providerSources  map[string][]string
 	modeGauge        *prometheus.GaugeVec
 	receiptsTotal    *prometheus.CounterVec
+	wouldDenyTotal   *prometheus.CounterVec
+	deniedTotal      *prometheus.CounterVec
 	coll             *mongo.Collection
 	signSem          chan struct{}
 	now              func() time.Time
@@ -158,6 +161,18 @@ func (s *syncGrants) Init(a *app.App) error {
 		Name:      "receipts_total",
 		Help:      "Sync receipt requests processed by status.",
 	}, []string{"status"})
+	s.wouldDenyTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "coordinator",
+		Subsystem: "sync_grants",
+		Name:      "would_deny_total",
+		Help:      "Coordinator write operations without a covering SyncWrite grant allowed in non-enforced mode.",
+	}, []string{"op"})
+	s.deniedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "coordinator",
+		Subsystem: "sync_grants",
+		Name:      "denied_total",
+		Help:      "Coordinator write operations rejected for lacking a covering SyncWrite grant.",
+	}, []string{"op"})
 	s.modeGauge.WithLabelValues(ModeOpen).Set(boolGauge(s.mode == ModeOpen))
 	s.modeGauge.WithLabelValues(ModeGrants).Set(boolGauge(s.mode == ModeGrants))
 	s.enforcedGauge.Set(boolGauge(s.conf.Enforced))
@@ -186,7 +201,13 @@ func (s *syncGrants) Run(ctx context.Context) error {
 	}
 	if s.metric != nil {
 		if registry := s.metric.Registry(); registry != nil {
-			registry.MustRegister(s.modeGauge, s.enforcedGauge, s.receiptsTotal)
+			registry.MustRegister(
+				s.modeGauge,
+				s.enforcedGauge,
+				s.receiptsTotal,
+				s.wouldDenyTotal,
+				s.deniedTotal,
+			)
 		}
 	}
 	return nil
