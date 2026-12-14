@@ -3,6 +3,7 @@ package coordinator
 import (
 	"context"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -359,6 +360,97 @@ func TestCoordinator_AclAddRecordOwner(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, cachedOwner.Equals(member.SignKey.GetPublic()))
 		assert.Equal(t, fx.consensus.log(spaceId)[2], changed)
+	})
+	t.Run("a transfer whose event log write ends after the space went back to its owner writes no owner", func(t *testing.T) {
+		fx := newAclFixture(t)
+		t.Cleanup(func() { fx.finish(t) })
+		fx.newAcl(t, spaceId, owner)
+		fx.putMembers(t, spaceId, owner, list.AclPermissionsWriter, member)
+		fx.accountLimit.EXPECT().GetLimitsBySpace(gomock.Any(), spaceId).Return(accountlimit.SpaceLimits{
+			SpaceMembersRead:  100,
+			SpaceMembersWrite: 100,
+		}, nil).AnyTimes()
+
+		// the owner in the document of the space, with the writes of it and of the deletion log
+		var (
+			mu      sync.Mutex
+			stored  = owner.SignKey.GetPublic().Account()
+			written []string
+			logged  []string
+		)
+		fx.spaceStatus.EXPECT().Status(gomock.Any(), spaceId).DoAndReturn(func(context.Context, string) (spacestatus.StatusEntry, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return spacestatus.StatusEntry{SpaceId: spaceId, Identity: stored, IsShareable: true}, nil
+		}).AnyTimes()
+		fx.spaceStatus.EXPECT().ChangeOwner(gomock.Any(), spaceId, gomock.Any()).DoAndReturn(func(_ context.Context, _, identity string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			stored, written = identity, append(written, identity)
+			return nil
+		}).AnyTimes()
+		fx.deletionLog.EXPECT().AddOwnershipChange(gomock.Any(), spaceId, gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, _, previous, _ string) (string, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				logged = append(logged, previous)
+				return "logId", nil
+			}).AnyTimes()
+
+		// the event log holds the first record it gets until the test lets it go
+		reached, resume := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(resume) })
+		fx.aclEventLog.EXPECT().AddLog(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, acleventlog.AclEventLogEntry) error {
+			close(reached)
+			<-resume
+			return nil
+		})
+		fx.aclEventLog.EXPECT().AddLog(gomock.Any(), gomock.Any()).Return(nil)
+
+		away, err := fx.aclOf(t, spaceId, owner).RecordBuilder().BuildOwnershipChange(list.OwnershipChangePayload{
+			NewOwner:            member.SignKey.GetPublic(),
+			OldOwnerPermissions: list.AclPermissionsAdmin,
+		})
+		require.NoError(t, err)
+		payload, err := away.MarshalVT()
+		require.NoError(t, err)
+		var (
+			awayErr error
+			done    = make(chan struct{})
+		)
+		go func() {
+			defer close(done)
+			_, awayErr = fx.AclAddRecord(accountCtx(t, owner.SignKey.GetPublic()), spaceId, payload)
+		}()
+		defer func() {
+			release()
+			<-done
+		}()
+		select {
+		case <-reached:
+		case <-done:
+			require.FailNow(t, "the transfer ended before its event log write", "error: %v", awayErr)
+		}
+
+		// the network has the transfer, and the new owner hands the space back in a request that ends
+		back, err := fx.aclOf(t, spaceId, member).RecordBuilder().BuildOwnershipChange(list.OwnershipChangePayload{
+			NewOwner:            owner.SignKey.GetPublic(),
+			OldOwnerPermissions: list.AclPermissionsAdmin,
+		})
+		_, err = fx.addRecord(t, spaceId, member, back, err)
+		require.NoError(t, err)
+
+		release()
+		<-done
+		require.NoError(t, awayErr)
+		aclOwner, err := fx.coordinator.acl.OwnerPubKey(context.Background(), spaceId)
+		require.NoError(t, err)
+		require.True(t, aclOwner.Equals(owner.SignKey.GetPublic()))
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, aclOwner.Account(), stored)
+		assert.Empty(t, written)
+		assert.Empty(t, logged)
 	})
 }
 

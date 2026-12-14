@@ -487,14 +487,9 @@ func (c *coordinator) AclAddRecord(ctx context.Context, spaceId string, payload 
 	}
 
 	hasGuestRole := spacestatus.HasGuestRole(statusEntry.HeaderType)
-	// the owner the record leads to
-	var owner crypto.PubKey
-	afterValid := func(before, after *list.AclState) (err error) {
-		if owner, err = after.OwnerPubKey(); err != nil {
-			return err
-		}
+	afterValid := func(before, after *list.AclState) error {
 		if !hasGuestRole {
-			if err = checkNoNewGuest(before, after); err != nil {
+			if err := checkNoNewGuest(before, after); err != nil {
 				return err
 			}
 		}
@@ -537,9 +532,14 @@ func (c *coordinator) AclAddRecord(ctx context.Context, spaceId string, payload 
 		return
 	}
 
-	if owner != nil && owner.Account() != statusEntry.Identity {
-		log.InfoCtx(ctx, "owner change detected", zap.String("spaceId", spaceId), zap.String("newOwner", owner.Account()), zap.String("oldOwner", statusEntry.Identity))
-		if err = c.spaceStatus.ChangeOwner(ctx, spaceId, owner.Account()); err != nil {
+	// the current owner of the acl: the acl service has the record applied by the time the add returns
+	ownerPubKey, err := c.acl.OwnerPubKey(ctx, spaceId)
+	if err != nil {
+		return
+	}
+	if ownerPubKey.Account() != statusEntry.Identity {
+		log.InfoCtx(ctx, "owner change detected", zap.String("spaceId", spaceId), zap.String("newOwner", ownerPubKey.Account()), zap.String("oldOwner", statusEntry.Identity))
+		if err = c.spaceStatus.ChangeOwner(ctx, spaceId, ownerPubKey.Account()); err != nil {
 			return
 		}
 		if _, err = c.deletionLog.AddOwnershipChange(ctx, spaceId, statusEntry.Identity, rawRecordWithId.Id); err != nil {
