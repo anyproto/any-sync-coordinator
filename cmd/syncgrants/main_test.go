@@ -188,8 +188,14 @@ func TestCLI_CohortSubcommands(t *testing.T) {
 	require.NoError(t, run(ctx, []string{"-c", cfgPath, "cohort", "grant", "--valid-until", "2030-01-01T00:00:00Z"}, &out))
 	assert.Contains(t, out.String(), "applied transition grants for 1 cohort account(s)")
 
+	// Same validUntil succeeds without --force; different validUntil refuses unless --force is passed.
 	out.Reset()
-	require.NoError(t, run(ctx, []string{"-c", cfgPath, "cohort", "apply", "--valid-until", "2030-06-01T00:00:00Z"}, &out))
+	require.NoError(t, run(ctx, []string{"-c", cfgPath, "cohort", "grant", "--valid-until", "2030-01-01T00:00:00Z"}, &out))
+	out.Reset()
+	require.ErrorContains(t, run(ctx, []string{"-c", cfgPath, "cohort", "apply", "--valid-until", "2030-06-01T00:00:00Z"}, &out), "--force")
+
+	out.Reset()
+	require.NoError(t, run(ctx, []string{"-c", cfgPath, "cohort", "apply", "--valid-until", "2030-06-01T00:00:00Z", "--force"}, &out))
 	assert.Contains(t, out.String(), "applied transition grants for 1 cohort account(s)")
 
 	out.Reset()

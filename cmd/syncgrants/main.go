@@ -88,6 +88,7 @@ type cohortGrantOptions struct {
 	ttl          time.Duration
 	allowPast    bool
 	allowEmptyDB bool
+	force        bool
 }
 
 type rowView struct {
@@ -470,7 +471,7 @@ func runCohortGrantOnly(ctx context.Context, globals globalArgs, args []string, 
 		return err
 	}
 	defer handle.close(ctx)
-	applied, err := handle.grants.CohortGrant(ctx, validUntil)
+	applied, err := handle.grants.CohortGrant(ctx, validUntil, opts.force)
 	if err != nil {
 		return err
 	}
@@ -488,7 +489,7 @@ func runCohortApply(ctx context.Context, globals globalArgs, args []string, out 
 		return err
 	}
 	defer handle.close(ctx)
-	applied, err := handle.grants.CohortApply(ctx, validUntil)
+	applied, err := handle.grants.CohortApply(ctx, validUntil, opts.force)
 	if err != nil {
 		return err
 	}
@@ -504,6 +505,7 @@ func parseCohortGrantArgs(name string, globals globalArgs, args []string) (opts 
 	fs.DurationVar(&opts.ttl, "ttl", 0, "transition grant duration from now (e.g. 2160h)")
 	fs.BoolVar(&opts.allowPast, "allow-past", false, "allow past --valid-until timestamps")
 	fs.BoolVar(&opts.allowEmptyDB, "allow-empty-db", globals.allowEmptyDB, "allow running when spaces collection is empty")
+	fs.BoolVar(&opts.force, "force", false, "override previously recorded cohort validUntil")
 	if err = fs.Parse(args); err != nil {
 		return cohortGrantOptions{}, 0, err
 	}

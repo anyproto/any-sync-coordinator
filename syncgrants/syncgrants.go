@@ -61,8 +61,8 @@ type SyncGrants interface {
 	IssueReceipt(ctx context.Context, networkKey crypto.PrivKey, accountPubKey crypto.PubKey) (resp *coordinatorproto.GetSyncReceiptResponse, err error)
 	CheckWrite(ctx context.Context, identity, spaceId, op string) error
 	CohortSnapshot(ctx context.Context) (res CohortSnapshotResult, err error)
-	CohortGrant(ctx context.Context, validUntil uint64) (applied int, err error)
-	CohortApply(ctx context.Context, validUntil uint64) (applied int, err error)
+	CohortGrant(ctx context.Context, validUntil uint64, force bool) (applied int, err error)
+	CohortApply(ctx context.Context, validUntil uint64, force bool) (applied int, err error)
 	CohortReconcile(ctx context.Context) (res CohortReconcileResult, err error)
 	CohortDrop(ctx context.Context) error
 }
@@ -488,11 +488,16 @@ func (s *syncGrants) applyEntry(ctx context.Context, entry *coordinatorproto.Acc
 			}
 			_, insErr := coll.InsertOne(ctx, doc)
 			if insErr == nil {
-				s.invalidateReceipt(entry.Identity)
+				db.OnCommit(ctx, func() {
+					s.invalidateReceipt(entry.Identity)
+				})
 				return &coordinatorproto.AccountGrantsResult{
 					Status:         coordinatorproto.AccountGrantsStatus_GrantsApplied,
 					StoredRevision: entry.Revision,
 				}, nil
+			}
+			if db.IsTransientTransactionError(insErr) {
+				return nil, insErr
 			}
 			if mongo.IsDuplicateKeyError(insErr) {
 				continue
@@ -511,7 +516,9 @@ func (s *syncGrants) applyEntry(ctx context.Context, entry *coordinatorproto.Acc
 			status := coordinatorproto.AccountGrantsStatus_GrantsConflict
 			if grantsEqual(state.stored.toProtoGrants(), entry.Grants) {
 				status = coordinatorproto.AccountGrantsStatus_GrantsApplied
-				s.invalidateReceipt(entry.Identity)
+				db.OnCommit(ctx, func() {
+					s.invalidateReceipt(entry.Identity)
+				})
 			}
 			return &coordinatorproto.AccountGrantsResult{
 				Status:         status,
@@ -538,7 +545,9 @@ func (s *syncGrants) applyEntry(ctx context.Context, entry *coordinatorproto.Acc
 			return nil, updErr
 		}
 		if updRes.MatchedCount == 1 {
-			s.invalidateReceipt(entry.Identity)
+			db.OnCommit(ctx, func() {
+				s.invalidateReceipt(entry.Identity)
+			})
 			return &coordinatorproto.AccountGrantsResult{
 				Status:         coordinatorproto.AccountGrantsStatus_GrantsApplied,
 				StoredRevision: entry.Revision,

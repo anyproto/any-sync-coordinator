@@ -87,18 +87,18 @@ func (mr *MockSyncGrantsMockRecorder) Close(ctx any) *gomock.Call {
 }
 
 // CohortApply mocks base method.
-func (m *MockSyncGrants) CohortApply(ctx context.Context, validUntil uint64) (int, error) {
+func (m *MockSyncGrants) CohortApply(ctx context.Context, validUntil uint64, force bool) (int, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CohortApply", ctx, validUntil)
+	ret := m.ctrl.Call(m, "CohortApply", ctx, validUntil, force)
 	ret0, _ := ret[0].(int)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // CohortApply indicates an expected call of CohortApply.
-func (mr *MockSyncGrantsMockRecorder) CohortApply(ctx, validUntil any) *gomock.Call {
+func (mr *MockSyncGrantsMockRecorder) CohortApply(ctx, validUntil, force any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CohortApply", reflect.TypeOf((*MockSyncGrants)(nil).CohortApply), ctx, validUntil)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CohortApply", reflect.TypeOf((*MockSyncGrants)(nil).CohortApply), ctx, validUntil, force)
 }
 
 // CohortDrop mocks base method.
@@ -116,18 +116,18 @@ func (mr *MockSyncGrantsMockRecorder) CohortDrop(ctx any) *gomock.Call {
 }
 
 // CohortGrant mocks base method.
-func (m *MockSyncGrants) CohortGrant(ctx context.Context, validUntil uint64) (int, error) {
+func (m *MockSyncGrants) CohortGrant(ctx context.Context, validUntil uint64, force bool) (int, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CohortGrant", ctx, validUntil)
+	ret := m.ctrl.Call(m, "CohortGrant", ctx, validUntil, force)
 	ret0, _ := ret[0].(int)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // CohortGrant indicates an expected call of CohortGrant.
-func (mr *MockSyncGrantsMockRecorder) CohortGrant(ctx, validUntil any) *gomock.Call {
+func (mr *MockSyncGrantsMockRecorder) CohortGrant(ctx, validUntil, force any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CohortGrant", reflect.TypeOf((*MockSyncGrants)(nil).CohortGrant), ctx, validUntil)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CohortGrant", reflect.TypeOf((*MockSyncGrants)(nil).CohortGrant), ctx, validUntil, force)
 }
 
 // CohortReconcile mocks base method.
