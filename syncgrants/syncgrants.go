@@ -83,32 +83,32 @@ type inboxConfigProvider interface {
 }
 
 type syncGrants struct {
-	enforcedGauge    prometheus.Gauge
-	metric           metric.Metric
-	receiptCache     ocache.OCache
-	limiterCache     ocache.OCache
-	db               db.Database
-	providerSources  map[string][]string
-	receiptFlags     map[string][]*atomic.Bool
-	modeGauge        *prometheus.GaugeVec
-	cohortColl       *mongo.Collection
-	receiptsTotal    *prometheus.CounterVec
-	wouldDenyTotal   *prometheus.CounterVec
-	deniedTotal      *prometheus.CounterVec
-	checkErrorsTotal *prometheus.CounterVec
-	coll             *mongo.Collection
-	signSem          chan struct{}
-	spacesColl       *mongo.Collection
-	now              func() time.Time
+	enforcedGauge        prometheus.Gauge
+	metric               metric.Metric
+	receiptCache         ocache.OCache
+	limiterCache         ocache.OCache
+	db                   db.Database
+	providerSources      map[string][]string
+	receiptFlags         map[string][]*atomic.Bool
+	modeGauge            *prometheus.GaugeVec
+	cohortColl           *mongo.Collection
+	receiptsTotal        *prometheus.CounterVec
+	wouldDenyTotal       *prometheus.CounterVec
+	deniedTotal          *prometheus.CounterVec
+	checkErrorsTotal     *prometheus.CounterVec
+	coll                 *mongo.Collection
+	signSem              chan struct{}
+	spacesColl           *mongo.Collection
+	now                  func() time.Time
 	onLoadReceipt        func()
 	onCohortOp           func(op string)
 	onApplyCohortChunk   func()
-	collName         string
-	cohortCollName   string
-	spacesCollName   string
-	mode             string
-	conf             Config
-	invMu            sync.Mutex
+	collName             string
+	cohortCollName       string
+	spacesCollName       string
+	mode                 string
+	conf                 Config
+	invMu                sync.Mutex
 	maxReceiptPeriod     time.Duration
 	emptyRetryAfter      time.Duration
 	receiptCacheTTL      time.Duration
