@@ -439,15 +439,16 @@ func TestIssueReceipt_NonBlockingInvalidationIdempotentRetryAndCancel(t *testing
 	_, accPub := newKeyPair(t)
 	id := accPub.Account()
 
-	// 1. Set does not block behind a slow in-flight loadReceipt, and the invalidated in-flight receipt is discarded.
+	// 1. Set does not block behind a slow in-flight loadReceipt that already finished its Mongo read (0 grants),
+	// and the invalidated stale result is discarded via cr.invFlag and reloaded with 1 grant.
 	inLoad := make(chan struct{})
 	releaseLoad := make(chan struct{})
-	var hookOnce sync.Once
+	var loadCalls atomic.Int32
 	sg.onLoadReceipt = func() {
-		hookOnce.Do(func() {
+		if loadCalls.Add(1) == 1 {
 			close(inLoad)
 			<-releaseLoad
-		})
+		}
 	}
 
 	issueDone := make(chan error, 1)
@@ -491,6 +492,7 @@ func TestIssueReceipt_NonBlockingInvalidationIdempotentRetryAndCancel(t *testing
 
 	close(releaseLoad)
 	require.NoError(t, <-issueDone)
+	assert.Equal(t, int32(2), loadCalls.Load(), "stale post-Mongo load must be discarded and reloaded once")
 	sg.onLoadReceipt = nil
 
 	//Subsequent IssueReceipt sees the post-Set granted receipt (capped to 10s maxReceiptPeriod).
@@ -544,4 +546,45 @@ func TestIssueReceipt_NonBlockingInvalidationIdempotentRetryAndCancel(t *testing
 	activeFlags := len(sg.receiptFlags)
 	sg.invMu.Unlock()
 	assert.LessOrEqual(t, activeFlags, 2)
+}
+
+func TestIssueReceipt_PostLoadCacheTTL(t *testing.T) {
+	ctx := context.Background()
+	baseUnix := int64(1800000000)
+	var nowUnix atomic.Int64
+	nowUnix.Store(baseUnix)
+
+	fx := newStoreFixture(t, Config{
+		Mode:             ModeOpen,
+		MaxReceiptPeriod: time.Hour,
+		ReceiptCacheTTL:  10 * time.Second,
+		ReceiptRate:      100,
+		ReceiptBurst:     100,
+	})
+	sg := fx.SyncGrants.(*syncGrants)
+	sg.now = func() time.Time { return time.Unix(nowUnix.Load(), 0).UTC() }
+
+	// Simulate 4s of Mongo/load latency before signing finishes.
+	sg.onLoadReceipt = func() {
+		nowUnix.Add(4)
+	}
+	netKey, _ := newKeyPair(t)
+	_, accPub := newKeyPair(t)
+
+	r1, err := fx.IssueReceipt(ctx, netKey, accPub)
+	require.NoError(t, err)
+	sg.onLoadReceipt = nil
+
+	// At base+12s (> base+10s pre-load, < base+14s post-load), receipt is still cached.
+	nowUnix.Store(baseUnix + 12)
+	r2, err := fx.IssueReceipt(ctx, netKey, accPub)
+	require.NoError(t, err)
+	assert.Equal(t, r1.Receipt, r2.Receipt)
+	assert.Equal(t, 1.0, readCounterValue(t, fx.metric.Registry(), "coordinator_sync_grants_receipts_total", map[string]string{"status": ReceiptStatusCached}))
+
+	// At base+14s (>= post-load expiresAt), receipt expires and reloads.
+	nowUnix.Store(baseUnix + 14)
+	r3, err := fx.IssueReceipt(ctx, netKey, accPub)
+	require.NoError(t, err)
+	assert.NotEqual(t, r1.Receipt, r3.Receipt)
 }
