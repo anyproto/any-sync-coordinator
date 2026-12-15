@@ -118,6 +118,7 @@ func newFixtureServer(t *testing.T, nodeConf *mockNodeConf, account *accounttest
 	}
 
 	anymock.ExpectComp(fxS.spaceStatus.EXPECT(), spacestatus.CName)
+	fxS.spaceStatus.EXPECT().RegisterSpaceRemoveHook(gomock.Any()).AnyTimes()
 	anymock.ExpectComp(fxS.coordLog.EXPECT(), coordinatorlog.CName)
 	anymock.ExpectComp(fxS.deletionLog.EXPECT(), deletionlog.CName)
 	anymock.ExpectComp(fxS.acl.EXPECT(), acl.CName)

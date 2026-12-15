@@ -83,6 +83,15 @@ type expiryOptions struct {
 	allowPast  bool
 }
 
+type cohortGrantOptions struct {
+	configPath   string
+	validUntil   string
+	ttl          time.Duration
+	allowPast    bool
+	allowEmptyDB bool
+	force        bool
+}
+
 type rowView struct {
 	Identity  string      `json:"identity"`
 	Source    string      `json:"source"`
@@ -165,7 +174,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if parsed.showHelp {
 			return nil
 		}
-		return errors.New("subcommand required: expected set or get")
+		return errors.New("subcommand required: expected set, get, or cohort")
 	}
 
 	switch parsed.rest[0] {
@@ -173,8 +182,10 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return runSet(ctx, parsed, parsed.rest[1:], out)
 	case "get":
 		return runGet(ctx, parsed, parsed.rest[1:], out)
+	case "cohort":
+		return runCohort(ctx, parsed, parsed.rest[1:], out)
 	default:
-		return fmt.Errorf("unknown subcommand %q: expected set or get", parsed.rest[0])
+		return fmt.Errorf("unknown subcommand %q: expected set, get, or cohort", parsed.rest[0])
 	}
 }
 
@@ -215,8 +226,13 @@ func parseGlobalArgs(args []string) (parsed globalArgs, err error) {
 func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "Usage: any-sync-grants [-c config.yml] [--allow-empty-db] <subcommand> [flags]")
 	fmt.Fprintln(out, "Subcommands:")
-	fmt.Fprintln(out, "  set   Set or clear admin sync grants for one or more identities")
-	fmt.Fprintln(out, "  get   Print stored grant rows for an identity")
+	fmt.Fprintln(out, "  set              Set or clear admin sync grants for one or more identities")
+	fmt.Fprintln(out, "  get              Print stored grant rows for an identity")
+	fmt.Fprintln(out, "  cohort snapshot  Freeze the live tech-account transition cohort")
+	fmt.Fprintln(out, "  cohort grant     Apply transition grants to the frozen cohort")
+	fmt.Fprintln(out, "  cohort apply     Freeze cohort if not frozen and apply transition grants")
+	fmt.Fprintln(out, "  cohort reconcile Reconcile active transition grants against live tech spaces")
+	fmt.Fprintln(out, "  cohort drop      Drop the frozen transition cohort collection")
 }
 
 func bootstrapStore(ctx context.Context, configPath string, allowEmptyDB bool) (*storeHandle, error) {
@@ -392,6 +408,177 @@ func runGet(ctx context.Context, globals globalArgs, args []string, out io.Write
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
 	return enc.Encode(views)
+}
+
+func runCohort(ctx context.Context, globals globalArgs, args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("cohort action required: expected snapshot, grant, apply, reconcile, or drop")
+	}
+	switch args[0] {
+	case "snapshot":
+		return runCohortSnapshot(ctx, globals, args[1:], out)
+	case "grant":
+		return runCohortGrantOnly(ctx, globals, args[1:], out)
+	case "apply":
+		return runCohortApply(ctx, globals, args[1:], out)
+	case "reconcile":
+		return runCohortReconcile(ctx, globals, args[1:], out)
+	case "drop":
+		return runCohortDrop(ctx, globals, args[1:], out)
+	default:
+		return fmt.Errorf("unknown cohort action %q: expected snapshot, grant, apply, reconcile, or drop", args[0])
+	}
+}
+
+func runCohortSnapshot(ctx context.Context, globals globalArgs, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("cohort snapshot", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var configPath string
+	var allowEmptyDB bool
+	fs.StringVar(&configPath, "c", globals.configPath, "path to coordinator config file")
+	fs.BoolVar(&allowEmptyDB, "allow-empty-db", globals.allowEmptyDB, "allow running when spaces collection is empty")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+
+	handle, err := bootstrapStore(ctx, configPath, allowEmptyDB)
+	if err != nil {
+		return err
+	}
+	defer handle.close(ctx)
+
+	res, err := handle.grants.CohortSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	state := "frozen"
+	if res.AlreadyFrozen {
+		state = "already frozen"
+	}
+	fmt.Fprintf(out, "cohort snapshot %s (%d account(s))\n", state, res.Accounts)
+	return nil
+}
+
+func runCohortGrantOnly(ctx context.Context, globals globalArgs, args []string, out io.Writer) error {
+	opts, validUntil, err := parseCohortGrantArgs("cohort grant", globals, args)
+	if err != nil {
+		return err
+	}
+	handle, err := bootstrapStore(ctx, opts.configPath, opts.allowEmptyDB)
+	if err != nil {
+		return err
+	}
+	defer handle.close(ctx)
+	applied, err := handle.grants.CohortGrant(ctx, validUntil, opts.force)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "applied %s grants for %d cohort account(s)\n", syncgrants.SourceTransition, applied)
+	return nil
+}
+
+func runCohortApply(ctx context.Context, globals globalArgs, args []string, out io.Writer) error {
+	opts, validUntil, err := parseCohortGrantArgs("cohort apply", globals, args)
+	if err != nil {
+		return err
+	}
+	handle, err := bootstrapStore(ctx, opts.configPath, opts.allowEmptyDB)
+	if err != nil {
+		return err
+	}
+	defer handle.close(ctx)
+	applied, err := handle.grants.CohortApply(ctx, validUntil, opts.force)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "applied %s grants for %d cohort account(s)\n", syncgrants.SourceTransition, applied)
+	return nil
+}
+
+func parseCohortGrantArgs(name string, globals globalArgs, args []string) (opts cohortGrantOptions, validUntil uint64, err error) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&opts.configPath, "c", globals.configPath, "path to coordinator config file")
+	fs.StringVar(&opts.validUntil, "valid-until", "", "transition grant expiration as unix seconds or RFC3339")
+	fs.DurationVar(&opts.ttl, "ttl", 0, "transition grant duration from now (e.g. 2160h)")
+	fs.BoolVar(&opts.allowPast, "allow-past", false, "allow past --valid-until timestamps")
+	fs.BoolVar(&opts.allowEmptyDB, "allow-empty-db", globals.allowEmptyDB, "allow running when spaces collection is empty")
+	fs.BoolVar(&opts.force, "force", false, "override previously recorded cohort validUntil")
+	if err = fs.Parse(args); err != nil {
+		return cohortGrantOptions{}, 0, err
+	}
+	if fs.NArg() > 0 {
+		return cohortGrantOptions{}, 0, fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	validUntil, err = parseValidUntil(expiryOptions{
+		validUntil: opts.validUntil,
+		ttl:        opts.ttl,
+		allowClear: false,
+		allowPast:  opts.allowPast,
+	}, time.Now())
+	if err != nil {
+		return cohortGrantOptions{}, 0, err
+	}
+	return opts, validUntil, nil
+}
+
+func runCohortReconcile(ctx context.Context, globals globalArgs, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("cohort reconcile", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var configPath string
+	var allowEmptyDB bool
+	fs.StringVar(&configPath, "c", globals.configPath, "path to coordinator config file")
+	fs.BoolVar(&allowEmptyDB, "allow-empty-db", globals.allowEmptyDB, "allow running when spaces collection is empty")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+
+	handle, err := bootstrapStore(ctx, configPath, allowEmptyDB)
+	if err != nil {
+		return err
+	}
+	defer handle.close(ctx)
+
+	res, err := handle.grants.CohortReconcile(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "reconciled transition grants: tombstoned %d of %d active account(s)\n",
+		res.Tombstoned, res.Checked)
+	return nil
+}
+
+func runCohortDrop(ctx context.Context, globals globalArgs, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("cohort drop", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var configPath string
+	var allowEmptyDB bool
+	fs.StringVar(&configPath, "c", globals.configPath, "path to coordinator config file")
+	fs.BoolVar(&allowEmptyDB, "allow-empty-db", globals.allowEmptyDB, "allow running when spaces collection is empty")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+
+	handle, err := bootstrapStore(ctx, configPath, allowEmptyDB)
+	if err != nil {
+		return err
+	}
+	defer handle.close(ctx)
+
+	if err = handle.grants.CohortDrop(ctx); err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "dropped transition cohort")
+	return nil
 }
 
 func collectIdentities(single, filePath string) ([]string, error) {

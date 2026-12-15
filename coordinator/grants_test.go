@@ -155,6 +155,7 @@ func newGrantsFixture(t *testing.T, grantsCfg syncgrants.Config) *grantsFixture 
 
 	anymock.ExpectComp(fx.nodeConf.EXPECT(), nodeconf.CName)
 	anymock.ExpectComp(fx.spaceStatus.EXPECT(), spacestatus.CName)
+	fx.spaceStatus.EXPECT().RegisterSpaceRemoveHook(gomock.Any()).AnyTimes()
 	anymock.ExpectComp(fx.coordLog.EXPECT(), coordinatorlog.CName)
 	anymock.ExpectComp(deletionLog.EXPECT(), deletionlog.CName)
 	anymock.ExpectComp(inboxSvc.EXPECT(), inbox.CName)

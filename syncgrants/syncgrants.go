@@ -29,6 +29,7 @@ import (
 
 	"github.com/anyproto/any-sync-coordinator/db"
 	"github.com/anyproto/any-sync-coordinator/inbox"
+	"github.com/anyproto/any-sync-coordinator/spacestatus"
 )
 
 // CName is the component name of the sync grants store.
@@ -59,6 +60,11 @@ type SyncGrants interface {
 	StoredRevision(ctx context.Context, identity, source string) (revision uint64, err error)
 	IssueReceipt(ctx context.Context, networkKey crypto.PrivKey, accountPubKey crypto.PubKey) (resp *coordinatorproto.GetSyncReceiptResponse, err error)
 	CheckWrite(ctx context.Context, identity, spaceId, op string) error
+	CohortSnapshot(ctx context.Context) (res CohortSnapshotResult, err error)
+	CohortGrant(ctx context.Context, validUntil uint64, force bool) (applied int, err error)
+	CohortApply(ctx context.Context, validUntil uint64, force bool) (applied int, err error)
+	CohortReconcile(ctx context.Context) (res CohortReconcileResult, err error)
+	CohortDrop(ctx context.Context) error
 }
 
 // New creates a new SyncGrants component.
@@ -85,16 +91,22 @@ type syncGrants struct {
 	providerSources      map[string][]string
 	receiptFlags         map[string][]*atomic.Bool
 	modeGauge            *prometheus.GaugeVec
+	cohortColl           *mongo.Collection
 	receiptsTotal        *prometheus.CounterVec
 	wouldDenyTotal       *prometheus.CounterVec
 	deniedTotal          *prometheus.CounterVec
 	checkErrorsTotal     *prometheus.CounterVec
 	coll                 *mongo.Collection
 	signSem              chan struct{}
+	spacesColl           *mongo.Collection
 	now                  func() time.Time
 	onLoadReceipt        func()
-	mode                 string
+	onCohortOp           func(op string)
+	onApplyCohortChunk   func()
 	collName             string
+	cohortCollName       string
+	spacesCollName       string
+	mode                 string
 	conf                 Config
 	invMu                sync.Mutex
 	maxReceiptPeriod     time.Duration
@@ -130,6 +142,11 @@ func (s *syncGrants) Init(a *app.App) error {
 		s.metric = comp.(metric.Metric)
 	}
 	s.collName = s.conf.EffectiveCollName()
+	s.cohortCollName = s.conf.EffectiveCohortCollName()
+	s.spacesCollName = spacestatus.DefaultSpacesCollName
+	if ss, err := app.GetComponent[spacestatus.SpaceStatus](a); err == nil && ss != nil {
+		ss.RegisterSpaceRemoveHook(s.removeSpaceTx)
+	}
 	s.mode = s.conf.EffectiveMode()
 	s.maxReceiptPeriod = s.conf.EffectiveMaxReceiptPeriod()
 	s.emptyRetryAfter = s.conf.EffectiveEmptyRetryAfter()
@@ -159,6 +176,8 @@ func (s *syncGrants) Init(a *app.App) error {
 
 	if s.db.Db() != nil {
 		s.coll = s.db.Db().Collection(s.collName)
+		s.cohortColl = s.db.Db().Collection(s.cohortCollName)
+		s.spacesColl = s.db.Db().Collection(s.spacesCollName)
 	}
 	if len(s.conf.Providers) > 0 {
 		s.providerSources = make(map[string][]string)
@@ -463,11 +482,16 @@ func (s *syncGrants) applyEntry(ctx context.Context, entry *coordinatorproto.Acc
 			}
 			_, insErr := coll.InsertOne(ctx, doc)
 			if insErr == nil {
-				s.invalidateReceipt(entry.Identity)
+				db.OnCommit(ctx, func() {
+					s.invalidateReceipt(entry.Identity)
+				})
 				return &coordinatorproto.AccountGrantsResult{
 					Status:         coordinatorproto.AccountGrantsStatus_GrantsApplied,
 					StoredRevision: entry.Revision,
 				}, nil
+			}
+			if db.IsTransientTransactionError(insErr) {
+				return nil, insErr
 			}
 			if mongo.IsDuplicateKeyError(insErr) {
 				continue
@@ -486,7 +510,9 @@ func (s *syncGrants) applyEntry(ctx context.Context, entry *coordinatorproto.Acc
 			status := coordinatorproto.AccountGrantsStatus_GrantsConflict
 			if grantsEqual(state.stored.toProtoGrants(), entry.Grants) {
 				status = coordinatorproto.AccountGrantsStatus_GrantsApplied
-				s.invalidateReceipt(entry.Identity)
+				db.OnCommit(ctx, func() {
+					s.invalidateReceipt(entry.Identity)
+				})
 			}
 			return &coordinatorproto.AccountGrantsResult{
 				Status:         status,
@@ -513,7 +539,9 @@ func (s *syncGrants) applyEntry(ctx context.Context, entry *coordinatorproto.Acc
 			return nil, updErr
 		}
 		if updRes.MatchedCount == 1 {
-			s.invalidateReceipt(entry.Identity)
+			db.OnCommit(ctx, func() {
+				s.invalidateReceipt(entry.Identity)
+			})
 			return &coordinatorproto.AccountGrantsResult{
 				Status:         coordinatorproto.AccountGrantsStatus_GrantsApplied,
 				StoredRevision: entry.Revision,

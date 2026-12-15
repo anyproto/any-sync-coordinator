@@ -86,6 +86,80 @@ func (mr *MockSyncGrantsMockRecorder) Close(ctx any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Close", reflect.TypeOf((*MockSyncGrants)(nil).Close), ctx)
 }
 
+// CohortApply mocks base method.
+func (m *MockSyncGrants) CohortApply(ctx context.Context, validUntil uint64, force bool) (int, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CohortApply", ctx, validUntil, force)
+	ret0, _ := ret[0].(int)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CohortApply indicates an expected call of CohortApply.
+func (mr *MockSyncGrantsMockRecorder) CohortApply(ctx, validUntil, force any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CohortApply", reflect.TypeOf((*MockSyncGrants)(nil).CohortApply), ctx, validUntil, force)
+}
+
+// CohortDrop mocks base method.
+func (m *MockSyncGrants) CohortDrop(ctx context.Context) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CohortDrop", ctx)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// CohortDrop indicates an expected call of CohortDrop.
+func (mr *MockSyncGrantsMockRecorder) CohortDrop(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CohortDrop", reflect.TypeOf((*MockSyncGrants)(nil).CohortDrop), ctx)
+}
+
+// CohortGrant mocks base method.
+func (m *MockSyncGrants) CohortGrant(ctx context.Context, validUntil uint64, force bool) (int, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CohortGrant", ctx, validUntil, force)
+	ret0, _ := ret[0].(int)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CohortGrant indicates an expected call of CohortGrant.
+func (mr *MockSyncGrantsMockRecorder) CohortGrant(ctx, validUntil, force any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CohortGrant", reflect.TypeOf((*MockSyncGrants)(nil).CohortGrant), ctx, validUntil, force)
+}
+
+// CohortReconcile mocks base method.
+func (m *MockSyncGrants) CohortReconcile(ctx context.Context) (syncgrants.CohortReconcileResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CohortReconcile", ctx)
+	ret0, _ := ret[0].(syncgrants.CohortReconcileResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CohortReconcile indicates an expected call of CohortReconcile.
+func (mr *MockSyncGrantsMockRecorder) CohortReconcile(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CohortReconcile", reflect.TypeOf((*MockSyncGrants)(nil).CohortReconcile), ctx)
+}
+
+// CohortSnapshot mocks base method.
+func (m *MockSyncGrants) CohortSnapshot(ctx context.Context) (syncgrants.CohortSnapshotResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CohortSnapshot", ctx)
+	ret0, _ := ret[0].(syncgrants.CohortSnapshotResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CohortSnapshot indicates an expected call of CohortSnapshot.
+func (mr *MockSyncGrantsMockRecorder) CohortSnapshot(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CohortSnapshot", reflect.TypeOf((*MockSyncGrants)(nil).CohortSnapshot), ctx)
+}
+
 // Config mocks base method.
 func (m *MockSyncGrants) Config() syncgrants.Config {
 	m.ctrl.T.Helper()

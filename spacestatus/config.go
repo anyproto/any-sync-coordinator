@@ -2,6 +2,10 @@ package spacestatus
 
 import "time"
 
+// DefaultSpacesCollName is the MongoDB collection name for space status documents.
+const DefaultSpacesCollName = collName
+
+// Config configures the space status service and background deletion sweep.
 type Config struct {
 	RunSeconds         int `yaml:"runSeconds"`
 	DeletionPeriodDays int `yaml:"deletionPeriodDays"`
