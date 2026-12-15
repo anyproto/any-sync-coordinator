@@ -16,7 +16,11 @@ const (
 )
 
 func (t InboxPacketType) String() string {
-	return [...]string{"Default"}[t]
+	names := [...]string{"Default"}
+	if t < 0 || int(t) >= len(names) {
+		return "Unknown"
+	}
+	return names[t]
 }
 
 type InboxKeyType int
@@ -26,17 +30,26 @@ const (
 )
 
 func (t InboxKeyType) String() string {
-	return [...]string{"Ed25519"}[t]
+	names := [...]string{"Ed25519"}
+	if t < 0 || int(t) >= len(names) {
+		return "Unknown"
+	}
+	return names[t]
 }
 
 type InboxPayloadType int
 
 const (
 	InboxPayloadTypeSpaceInvite InboxPayloadType = iota
+	InboxPayloadTypeRegularInvite
 )
 
 func (t InboxPayloadType) String() string {
-	return [...]string{"SpaceInvite"}[t]
+	names := [...]string{"SpaceInvite", "RegularInvite"}
+	if t < 0 || int(t) >= len(names) {
+		return "Unknown"
+	}
+	return names[t]
 }
 
 type InboxMessage struct {
@@ -59,10 +72,14 @@ type InboxPayload struct {
 	Body        []byte           `bson:"body"`
 }
 
+// InboxMessageFromRequest converts an incoming RPC request into an InboxMessage bound to the caller's identity.
 func InboxMessageFromRequest(ctx context.Context, in *coordinatorproto.InboxAddMessageRequest) (message *InboxMessage) {
+	if in.GetMessage().GetPacket().GetPayload() == nil {
+		return nil
+	}
 	accountPubKey, err := peer.CtxPubKey(ctx)
 	if err != nil {
-		return
+		return nil
 	}
 
 	message = &InboxMessage{
@@ -82,7 +99,11 @@ func InboxMessageFromRequest(ctx context.Context, in *coordinatorproto.InboxAddM
 	return
 }
 
+// InboxMessageToResponse converts a stored InboxMessage into its wire representation.
 func InboxMessageToResponse(msg *InboxMessage) *coordinatorproto.InboxMessage {
+	if msg == nil {
+		return nil
+	}
 	return &coordinatorproto.InboxMessage{
 		Id:         msg.Id.Hex(),
 		PacketType: coordinatorproto.InboxPacketType(msg.PacketType),

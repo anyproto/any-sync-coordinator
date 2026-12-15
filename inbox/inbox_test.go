@@ -75,12 +75,39 @@ func TestInbox_StrToObjId(t *testing.T) {
 
 }
 
+func TestInboxMessageFromRequest_NilGuards(t *testing.T) {
+	ictx, _, _ := newIdentityCtx()
+	for name, req := range map[string]*coordinatorproto.InboxAddMessageRequest{
+		"nil request": nil,
+		"nil message": {},
+		"nil packet":  {Message: &coordinatorproto.InboxMessage{}},
+		"nil payload": {Message: &coordinatorproto.InboxMessage{Packet: &coordinatorproto.InboxPacket{}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Nil(t, InboxMessageFromRequest(ictx, req))
+		})
+	}
+	assert.Nil(t, InboxMessageToResponse(nil))
+	assert.Equal(t, "Default", InboxPacketTypeDefault.String())
+	assert.Equal(t, "Unknown", InboxPacketType(-1).String())
+	assert.Equal(t, "Unknown", InboxPacketType(99).String())
+	assert.Equal(t, "Ed25519", InboxKeyTypeEd25519.String())
+	assert.Equal(t, "Unknown", InboxKeyType(99).String())
+	assert.Equal(t, "RegularInvite", InboxPayloadTypeRegularInvite.String())
+	assert.Equal(t, "Unknown", InboxPayloadType(99).String())
+}
+
 func TestInbox_AddMessage(t *testing.T) {
 	fxC := newFixture(t)
 	defer fxC.Finish(t)
 	ctx, pk, sk := newIdentityCtx()
 	msg, err := makeMessage(pk, sk)
 	require.NoError(t, err)
+
+	t.Run("nil message fails cleanly", func(t *testing.T) {
+		err := fxC.InboxAddMessage(ctx, nil)
+		require.ErrorIs(t, err, coordinatorproto.ErrInboxMessageVerifyFailed)
+	})
 
 	t.Run("message verify success", func(t *testing.T) {
 		dropColl(t, fxC)
