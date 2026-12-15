@@ -26,10 +26,10 @@ import (
 )
 
 const (
-	defaultConfigPath           = "etc/any-sync-coordinator.yml"
-	spacesCollName              = "spaces"
-	maxValidUntilUnix uint64    = 4102444800 // 2100-01-01T00:00:00Z
-	emptyDBGuardName            = "cli.emptydbguard"
+	defaultConfigPath        = "etc/any-sync-coordinator.yml"
+	spacesCollName           = "spaces"
+	maxValidUntilUnix uint64 = 4102444800 // 2100-01-01T00:00:00Z
+	emptyDBGuardName         = "cli.emptydbguard"
 )
 
 type globalArgs struct {
