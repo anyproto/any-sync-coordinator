@@ -225,8 +225,8 @@ func (c Config) Validate() error {
 	if c.ReceiptCacheTTL < 0 {
 		return fmt.Errorf("invalid syncGrants.receiptCacheTTL %v: must be >= 0", c.ReceiptCacheTTL)
 	}
-	if c.ReceiptRate < 0 {
-		return fmt.Errorf("invalid syncGrants.receiptRate %v: must be >= 0", c.ReceiptRate)
+	if math.IsNaN(c.ReceiptRate) || math.IsInf(c.ReceiptRate, 0) || c.ReceiptRate < 0 {
+		return fmt.Errorf("invalid syncGrants.receiptRate %v: must be finite and >= 0", c.ReceiptRate)
 	}
 	if c.ReceiptBurst < 0 {
 		return fmt.Errorf("invalid syncGrants.receiptBurst %d: must be >= 0", c.ReceiptBurst)
