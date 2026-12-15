@@ -77,26 +77,26 @@ type inboxConfigProvider interface {
 }
 
 type syncGrants struct {
-	enforcedGauge    prometheus.Gauge
-	metric           metric.Metric
-	receiptCache     ocache.OCache
-	limiterCache     ocache.OCache
-	db               db.Database
-	providerSources  map[string][]string
-	receiptFlags     map[string][]*atomic.Bool
-	modeGauge        *prometheus.GaugeVec
-	receiptsTotal    *prometheus.CounterVec
-	wouldDenyTotal   *prometheus.CounterVec
-	deniedTotal      *prometheus.CounterVec
-	checkErrorsTotal *prometheus.CounterVec
-	coll             *mongo.Collection
-	signSem          chan struct{}
-	now              func() time.Time
-	onLoadReceipt    func()
-	mode             string
-	collName         string
-	conf             Config
-	invMu            sync.Mutex
+	enforcedGauge        prometheus.Gauge
+	metric               metric.Metric
+	receiptCache         ocache.OCache
+	limiterCache         ocache.OCache
+	db                   db.Database
+	providerSources      map[string][]string
+	receiptFlags         map[string][]*atomic.Bool
+	modeGauge            *prometheus.GaugeVec
+	receiptsTotal        *prometheus.CounterVec
+	wouldDenyTotal       *prometheus.CounterVec
+	deniedTotal          *prometheus.CounterVec
+	checkErrorsTotal     *prometheus.CounterVec
+	coll                 *mongo.Collection
+	signSem              chan struct{}
+	now                  func() time.Time
+	onLoadReceipt        func()
+	mode                 string
+	collName             string
+	conf                 Config
+	invMu                sync.Mutex
 	maxReceiptPeriod     time.Duration
 	emptyRetryAfter      time.Duration
 	receiptCacheTTL      time.Duration
