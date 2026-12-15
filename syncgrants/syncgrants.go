@@ -93,6 +93,7 @@ type syncGrants struct {
 	receiptsTotal    *prometheus.CounterVec
 	wouldDenyTotal   *prometheus.CounterVec
 	deniedTotal      *prometheus.CounterVec
+	checkErrorsTotal *prometheus.CounterVec
 	coll             *mongo.Collection
 	signSem          chan struct{}
 	spacesColl       *mongo.Collection
@@ -214,6 +215,12 @@ func (s *syncGrants) Init(a *app.App) error {
 		Name:      "denied_total",
 		Help:      "Coordinator write operations rejected for lacking a covering SyncWrite grant.",
 	}, []string{"op"})
+	s.checkErrorsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "coordinator",
+		Subsystem: "sync_grants",
+		Name:      "check_errors_total",
+		Help:      "Coordinator write grant lookup errors by operation.",
+	}, []string{"op"})
 	s.modeGauge.WithLabelValues(ModeOpen).Set(boolGauge(s.mode == ModeOpen))
 	s.modeGauge.WithLabelValues(ModeGrants).Set(boolGauge(s.mode == ModeGrants))
 	s.enforcedGauge.Set(boolGauge(s.conf.Enforced))
@@ -248,6 +255,7 @@ func (s *syncGrants) Run(ctx context.Context) error {
 				s.receiptsTotal,
 				s.wouldDenyTotal,
 				s.deniedTotal,
+				s.checkErrorsTotal,
 			)
 		}
 	}

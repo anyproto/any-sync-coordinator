@@ -647,8 +647,8 @@ func parseValidUntil(opts expiryOptions, now time.Time) (uint64, error) {
 	}
 	nowUnix := uint64(max(0, now.Unix()))
 	if opts.ttl != 0 {
-		if opts.ttl <= 0 {
-			return 0, errors.New("--ttl must be > 0")
+		if opts.ttl < time.Second {
+			return 0, errors.New("--ttl must be >= 1s")
 		}
 		ts := now.Add(opts.ttl).Unix()
 		if ts <= 0 {
