@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"runtime"
 	"slices"
 	"strings"
@@ -43,6 +44,7 @@ const (
 	defaultReceiptRate      = 1.0
 	defaultReceiptBurst     = 10
 	defaultLimiterTTL       = 2 * time.Minute
+	maxLimiterTTL           = 24 * time.Hour
 )
 
 var reservedCollNames = []string{
@@ -135,15 +137,29 @@ func (c Config) EffectiveEmptyRetryAfter() time.Duration {
 	return c.EmptyRetryAfter
 }
 
-// EffectiveReceiptCacheTTL returns the per-account receipt cache TTL capped at 1m, defaulting to 30s.
+// EffectiveReceiptCacheTTL returns the per-account receipt cache TTL capped at min(1m, maxReceiptPeriod), defaulting to 30s.
 func (c Config) EffectiveReceiptCacheTTL() time.Duration {
-	if c.ReceiptCacheTTL == 0 {
-		return defaultReceiptCacheTTL
+	ttl := c.ReceiptCacheTTL
+	if ttl == 0 {
+		ttl = defaultReceiptCacheTTL
 	}
-	if c.ReceiptCacheTTL > maxReceiptCacheTTL {
-		return maxReceiptCacheTTL
+	return min(ttl, maxReceiptCacheTTL, c.EffectiveMaxReceiptPeriod())
+}
+
+// EffectiveLimiterTTL returns the per-account rate limiter cache TTL, at least max(2m, refillDuration) and capped at 24h.
+func (c Config) EffectiveLimiterTTL() time.Duration {
+	r := c.EffectiveReceiptRate()
+	b := c.EffectiveReceiptBurst()
+	ttl := defaultLimiterTTL
+	if r > 0 && b > 0 {
+		refillSec := float64(b) / r
+		if refillSec >= float64(maxLimiterTTL/time.Second) {
+			return maxLimiterTTL
+		}
+		refillDur := time.Duration(math.Ceil(refillSec * float64(time.Second)))
+		ttl = max(ttl, refillDur)
 	}
-	return c.ReceiptCacheTTL
+	return ttl
 }
 
 // EffectiveReceiptRate returns the per-account receipt request rate in tokens per second, defaulting to 1.0.

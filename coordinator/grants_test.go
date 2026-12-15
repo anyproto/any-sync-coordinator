@@ -3,6 +3,8 @@ package coordinator
 import (
 	"context"
 	"fmt"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-coordinator/accountlimit"
 	"github.com/anyproto/any-sync-coordinator/accountlimit/mock_accountlimit"
@@ -49,12 +52,39 @@ import (
 	"github.com/anyproto/any-sync-coordinator/syncgrants"
 )
 
+type recordedRequestLog struct {
+	rpc    string
+	fields []zap.Field
+}
+
+type recordingMetric struct {
+	metric.Metric
+	logs []recordedRequestLog
+	mu   sync.Mutex
+}
+
+func (m *recordingMetric) RequestLog(ctx context.Context, rpc string, fields ...zap.Field) {
+	m.mu.Lock()
+	m.logs = append(m.logs, recordedRequestLog{
+		rpc:    rpc,
+		fields: slices.Clone(fields),
+	})
+	m.mu.Unlock()
+	m.Metric.RequestLog(ctx, rpc, fields...)
+}
+
+func (m *recordingMetric) snapshot() []recordedRequestLog {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.logs)
+}
+
 type grantsFixture struct {
 	*coordinator
 	a           *app.App
 	ctrl        *gomock.Controller
 	db          db.Database
-	metric      metric.Metric
+	metric      *recordingMetric
 	syncGrants  syncgrants.SyncGrants
 	nodeConf    *mock_nodeconf.MockService
 	spaceStatus *mock_spacestatus.MockSpaceStatus
@@ -78,7 +108,7 @@ func newGrantsFixture(t *testing.T, grantsCfg syncgrants.Config) *grantsFixture 
 	}
 
 	database := db.New()
-	m := metric.New()
+	m := &recordingMetric{Metric: metric.New()}
 	sg := syncgrants.New()
 
 	fx := &grantsFixture{
@@ -244,6 +274,7 @@ func TestRpcHandler_GetSyncReceipt(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, payload.Grants, 1)
 		assert.True(t, payload.Grants[0].GetAllSpaces())
+		assert.Empty(t, fx.metric.snapshot())
 	})
 
 	t.Run("grants mode invalidates cached receipt on AccountGrantsSet and enforces rate limit", func(t *testing.T) {

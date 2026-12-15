@@ -147,6 +147,11 @@ func TestConfigValidationAndMetrics(t *testing.T) {
 		assert.Equal(t, 24*time.Hour, Config{EmptyRetryAfter: 48 * time.Hour}.EffectiveEmptyRetryAfter())
 		assert.Equal(t, 2*time.Hour, Config{EmptyRetryAfter: 2 * time.Hour}.EffectiveEmptyRetryAfter())
 		assert.Equal(t, time.Minute, Config{ReceiptCacheTTL: 5 * time.Minute}.EffectiveReceiptCacheTTL())
+		assert.Equal(t, 10*time.Second, Config{MaxReceiptPeriod: 10 * time.Second}.EffectiveReceiptCacheTTL())
+		assert.Equal(t, 10*time.Second, Config{MaxReceiptPeriod: 10 * time.Second, ReceiptCacheTTL: 45 * time.Second}.EffectiveReceiptCacheTTL())
+		assert.Equal(t, 2*time.Minute, Config{}.EffectiveLimiterTTL())
+		assert.Equal(t, 5*time.Minute, Config{ReceiptRate: 0.01, ReceiptBurst: 3}.EffectiveLimiterTTL())
+		assert.Equal(t, 24*time.Hour, Config{ReceiptRate: 1e-9, ReceiptBurst: 10}.EffectiveLimiterTTL())
 	})
 
 	t.Run("invalid configs fail closed", func(t *testing.T) {

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync/app"
@@ -78,14 +80,17 @@ type syncGrants struct {
 	limiterCache     ocache.OCache
 	db               db.Database
 	providerSources  map[string][]string
+	receiptFlags     map[string][]*atomic.Bool
 	modeGauge        *prometheus.GaugeVec
 	receiptsTotal    *prometheus.CounterVec
 	coll             *mongo.Collection
 	signSem          chan struct{}
 	now              func() time.Time
+	onLoadReceipt    func()
 	mode             string
 	collName         string
 	conf             Config
+	invMu            sync.Mutex
 	maxReceiptPeriod time.Duration
 	emptyRetryAfter  time.Duration
 	receiptCacheTTL  time.Duration
@@ -125,20 +130,22 @@ func (s *syncGrants) Init(a *app.App) error {
 	s.receiptRate = rate.Limit(s.conf.EffectiveReceiptRate())
 	s.receiptBurst = s.conf.EffectiveReceiptBurst()
 	s.signSem = make(chan struct{}, s.conf.EffectiveMaxSignConcurrency())
+	s.receiptFlags = make(map[string][]*atomic.Bool)
 
-	gcPeriod := max(5*time.Second, s.receiptCacheTTL/2)
+	gcPeriod := max(time.Second, s.receiptCacheTTL/2)
 	s.receiptCache = ocache.New(
 		s.loadReceipt,
 		ocache.WithTTL(s.receiptCacheTTL),
 		ocache.WithGCPeriod(gcPeriod),
 	)
+	limiterTTL := s.conf.EffectiveLimiterTTL()
 	s.limiterCache = ocache.New(
 		func(_ context.Context, _ string) (ocache.Object, error) {
 			return &accountLimiter{
 				lim: rate.NewLimiter(s.receiptRate, s.receiptBurst),
 			}, nil
 		},
-		ocache.WithTTL(defaultLimiterTTL),
+		ocache.WithTTL(limiterTTL),
 		ocache.WithGCPeriod(30*time.Second),
 	)
 
@@ -396,6 +403,7 @@ func (s *syncGrants) applyEntry(ctx context.Context, entry *coordinatorproto.Acc
 			status := coordinatorproto.AccountGrantsStatus_GrantsConflict
 			if grantsEqual(stored.toProtoGrants(), entry.Grants) {
 				status = coordinatorproto.AccountGrantsStatus_GrantsApplied
+				s.invalidateReceipt(entry.Identity)
 			}
 			return &coordinatorproto.AccountGrantsResult{
 				Status:         status,
