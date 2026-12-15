@@ -25,8 +25,8 @@ import (
 )
 
 type realSpaceStatusConfig struct {
-	spaceStatus spacestatus.Config
 	testAppConfig
+	spaceStatus spacestatus.Config
 }
 
 func (c *realSpaceStatusConfig) GetSpaceStatus() spacestatus.Config {
