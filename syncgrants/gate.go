@@ -7,6 +7,7 @@ import (
 	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/auth/authproto"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.uber.org/zap"
 )
 
 const (
@@ -28,6 +29,14 @@ func (s *syncGrants) CheckWrite(ctx context.Context, identity, spaceId, op strin
 		var err error
 		allowed, err = s.hasSyncWriteGrant(ctx, identity, spaceId, now)
 		if err != nil {
+			if !s.conf.Enforced {
+				log.Warn("sync grant lookup failed in non-enforced mode; allowing write",
+					zap.String("op", op),
+					zap.Error(err),
+				)
+				s.wouldDenyTotal.WithLabelValues(op).Inc()
+				return nil
+			}
 			return err
 		}
 	}

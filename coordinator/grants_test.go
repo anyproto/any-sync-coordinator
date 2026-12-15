@@ -3,6 +3,8 @@ package coordinator
 import (
 	"context"
 	"fmt"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,6 +34,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/anyproto/any-sync-coordinator/accountlimit"
 	"github.com/anyproto/any-sync-coordinator/accountlimit/mock_accountlimit"
@@ -56,12 +60,39 @@ import (
 	"github.com/anyproto/any-sync-coordinator/syncgrants"
 )
 
+type recordedRequestLog struct {
+	rpc    string
+	fields []zap.Field
+}
+
+type recordingMetric struct {
+	metric.Metric
+	logs []recordedRequestLog
+	mu   sync.Mutex
+}
+
+func (m *recordingMetric) RequestLog(ctx context.Context, rpc string, fields ...zap.Field) {
+	m.mu.Lock()
+	m.logs = append(m.logs, recordedRequestLog{
+		rpc:    rpc,
+		fields: slices.Clone(fields),
+	})
+	m.mu.Unlock()
+	m.Metric.RequestLog(ctx, rpc, fields...)
+}
+
+func (m *recordingMetric) snapshot() []recordedRequestLog {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.logs)
+}
+
 type grantsFixture struct {
 	*coordinator
 	a            *app.App
 	ctrl         *gomock.Controller
 	db           db.Database
-	metric       metric.Metric
+	metric       *recordingMetric
 	syncGrants   syncgrants.SyncGrants
 	nodeConf     *mock_nodeconf.MockService
 	spaceStatus  *mock_spacestatus.MockSpaceStatus
@@ -96,7 +127,7 @@ func newGrantsFixture(t *testing.T, grantsCfg syncgrants.Config) *grantsFixture 
 	}
 
 	database := db.New()
-	m := metric.New()
+	m := &recordingMetric{Metric: metric.New()}
 	sg := syncgrants.New()
 
 	fx := &grantsFixture{
@@ -264,6 +295,7 @@ func TestRpcHandler_GetSyncReceipt(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, payload.Grants, 1)
 		assert.True(t, payload.Grants[0].GetAllSpaces())
+		assert.Empty(t, fx.metric.snapshot())
 	})
 
 	t.Run("grants mode invalidates cached receipt on AccountGrantsSet and enforces rate limit", func(t *testing.T) {
@@ -621,5 +653,28 @@ func TestCoordinatorWriteGates(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Equal(t, unboundData, fs.blocks[unboundCid.String()])
+
+		// RequestLog must never log ErrGrantRequired next to content spaceId and identity.
+		for _, entry := range fx.metric.snapshot() {
+			for _, f := range entry.fields {
+				assert.NotEqual(t, zapcore.ErrorType, f.Type, "unexpected error field in %s RequestLog", entry.rpc)
+			}
+		}
+
+		// Non-grant errors continue to be logged in RequestLog.
+		fx.spaceStatus.EXPECT().Status(gomock.Any(), spaceId).Return(spacestatus.StatusEntry{
+			SpaceId:  spaceId,
+			Identity: "different.owner",
+			Type:     spacestatus.SpaceTypeRegular,
+		}, nil)
+		_, err = fx.drpcHandler.SpaceMakeShareable(ownerCtx, &coordinatorproto.SpaceMakeShareableRequest{SpaceId: spaceId})
+		require.ErrorIs(t, err, coordinatorproto.ErrForbidden)
+		logs := fx.metric.snapshot()
+		require.NotEmpty(t, logs)
+		last := logs[len(logs)-1]
+		assert.Equal(t, "coordinator.spaceMakeShareable", last.rpc)
+		assert.True(t, slices.ContainsFunc(last.fields, func(f zap.Field) bool {
+			return f.Type == zapcore.ErrorType
+		}))
 	})
 }

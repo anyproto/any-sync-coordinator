@@ -17,19 +17,27 @@ import (
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"github.com/anyproto/any-sync-coordinator/config"
 	"github.com/anyproto/any-sync-coordinator/db"
 	"github.com/anyproto/any-sync-coordinator/syncgrants"
 )
 
-const defaultConfigPath = "etc/any-sync-coordinator.yml"
+const (
+	defaultConfigPath           = "etc/any-sync-coordinator.yml"
+	spacesCollName              = "spaces"
+	maxValidUntilUnix uint64    = 4102444800 // 2100-01-01T00:00:00Z
+	emptyDBGuardName            = "cli.emptydbguard"
+)
 
 type globalArgs struct {
-	configPath  string
-	rest        []string
-	showVersion bool
-	showHelp    bool
+	configPath   string
+	rest         []string
+	showVersion  bool
+	showHelp     bool
+	allowEmptyDB bool
 }
 
 type setOptions struct {
@@ -42,17 +50,31 @@ type setOptions struct {
 	ttl            time.Duration
 	revision       uint64
 	clear          bool
+	permsSet       bool
+	spacesSet      bool
+	allowPast      bool
+	allowEmptyDB   bool
 }
 
 type getOptions struct {
-	configPath string
-	identity   string
+	configPath   string
+	identity     string
+	allowEmptyDB bool
+}
+
+type expiryOptions struct {
+	validUntil string
+	ttl        time.Duration
+	allowClear bool
+	allowPast  bool
 }
 
 type cohortGrantOptions struct {
-	configPath string
-	validUntil string
-	ttl        time.Duration
+	configPath   string
+	validUntil   string
+	ttl          time.Duration
+	allowPast    bool
+	allowEmptyDB bool
 }
 
 type rowView struct {
@@ -68,6 +90,50 @@ type grantView struct {
 	Spaces     []string `json:"spaces,omitempty"`
 	ValidUntil uint64   `json:"validUntil"`
 	AllSpaces  bool     `json:"allSpaces,omitempty"`
+}
+
+type emptyDBGuard struct {
+	ctx          context.Context
+	db           db.Database
+	allowEmptyDB bool
+}
+
+func (g *emptyDBGuard) Init(_ *app.App) error {
+	if g.allowEmptyDB {
+		return nil
+	}
+	count, err := g.db.Db().Collection(spacesCollName).CountDocuments(
+		g.ctx,
+		bson.D{},
+		options.Count().SetLimit(1),
+	)
+	if err != nil {
+		_ = g.db.Db().Client().Disconnect(g.ctx)
+		return err
+	}
+	if count == 0 {
+		_ = g.db.Db().Client().Disconnect(g.ctx)
+		return fmt.Errorf("database %q has 0 documents in %q collection (pass --allow-empty-db to override)",
+			g.db.Db().Name(), spacesCollName)
+	}
+	return nil
+}
+
+func (g *emptyDBGuard) Name() string {
+	return emptyDBGuardName
+}
+
+type storeHandle struct {
+	app    *app.App
+	db     db.Database
+	grants syncgrants.SyncGrants
+}
+
+func (h *storeHandle) close(ctx context.Context) {
+	_ = h.app.Close(ctx)
+	if h.db != nil && h.db.Db() != nil {
+		_ = h.db.Db().Client().Disconnect(ctx)
+	}
 }
 
 func main() {
@@ -98,11 +164,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 
 	switch parsed.rest[0] {
 	case "set":
-		return runSet(ctx, parsed.configPath, parsed.rest[1:], out)
+		return runSet(ctx, parsed, parsed.rest[1:], out)
 	case "get":
-		return runGet(ctx, parsed.configPath, parsed.rest[1:], out)
+		return runGet(ctx, parsed, parsed.rest[1:], out)
 	case "cohort":
-		return runCohort(ctx, parsed.configPath, parsed.rest[1:], out)
+		return runCohort(ctx, parsed, parsed.rest[1:], out)
 	default:
 		return fmt.Errorf("unknown subcommand %q: expected set, get, or cohort", parsed.rest[0])
 	}
@@ -123,6 +189,8 @@ func parseGlobalArgs(args []string) (parsed globalArgs, err error) {
 		case arg == "-v" || arg == "--version":
 			parsed.showVersion = true
 			return parsed, nil
+		case arg == "--allow-empty-db":
+			parsed.allowEmptyDB = true
 		case arg == "-c" || arg == "--config":
 			if i+1 >= len(args) {
 				return globalArgs{}, fmt.Errorf("flag %s requires a value", arg)
@@ -141,7 +209,7 @@ func parseGlobalArgs(args []string) (parsed globalArgs, err error) {
 }
 
 func printUsage(out io.Writer) {
-	fmt.Fprintln(out, "Usage: any-sync-grants [-c config.yml] <subcommand> [flags]")
+	fmt.Fprintln(out, "Usage: any-sync-grants [-c config.yml] [--allow-empty-db] <subcommand> [flags]")
 	fmt.Fprintln(out, "Subcommands:")
 	fmt.Fprintln(out, "  set              Set or clear admin sync grants for one or more identities")
 	fmt.Fprintln(out, "  get              Print stored grant rows for an identity")
@@ -151,25 +219,35 @@ func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "  cohort drop      Drop the frozen transition cohort collection")
 }
 
-func bootstrapStore(ctx context.Context, configPath string) (a *app.App, sg syncgrants.SyncGrants, err error) {
+func bootstrapStore(ctx context.Context, configPath string, allowEmptyDB bool) (*storeHandle, error) {
 	conf, err := config.NewFromFile(configPath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("read config %q: %w", configPath, err)
+		return nil, fmt.Errorf("read config %q: %w", configPath, err)
 	}
-	sg = syncgrants.New()
-	a = new(app.App)
-	a.Register(conf).Register(db.New()).Register(sg)
+	database := db.New()
+	guard := &emptyDBGuard{
+		ctx:          ctx,
+		db:           database,
+		allowEmptyDB: allowEmptyDB,
+	}
+	sg := syncgrants.New()
+	a := new(app.App)
+	a.Register(conf).Register(database).Register(guard).Register(sg)
 	if err = a.Start(ctx); err != nil {
-		return nil, nil, fmt.Errorf("start store: %w", err)
+		return nil, fmt.Errorf("start store: %w", err)
 	}
-	return a, sg, nil
+	return &storeHandle{
+		app:    a,
+		db:     database,
+		grants: sg,
+	}, nil
 }
 
-func runSet(ctx context.Context, defaultConf string, args []string, out io.Writer) error {
+func runSet(ctx context.Context, globals globalArgs, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("set", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	opts := setOptions{}
-	fs.StringVar(&opts.configPath, "c", defaultConf, "path to coordinator config file")
+	fs.StringVar(&opts.configPath, "c", globals.configPath, "path to coordinator config file")
 	fs.StringVar(&opts.identity, "identity", "", "target account identity")
 	fs.StringVar(&opts.identitiesFile, "identities-file", "", "file with one account identity per line")
 	fs.StringVar(&opts.perms, "perms", "syncWrite,fileWrite", "comma-separated permissions (syncWrite,fileWrite)")
@@ -178,12 +256,22 @@ func runSet(ctx context.Context, defaultConf string, args []string, out io.Write
 	fs.DurationVar(&opts.ttl, "ttl", 0, "grant duration from now (e.g. 720h)")
 	fs.Uint64Var(&opts.revision, "revision", 0, "explicit revision (defaults to max(storedRevision+1, nowUnixMilli))")
 	fs.BoolVar(&opts.clear, "clear", false, "tombstone empty grants while advancing revision")
+	fs.BoolVar(&opts.allowPast, "allow-past", false, "allow past --valid-until timestamps")
+	fs.BoolVar(&opts.allowEmptyDB, "allow-empty-db", globals.allowEmptyDB, "allow running when spaces collection is empty")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected arguments: %v", fs.Args())
 	}
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "perms":
+			opts.permsSet = true
+		case "spaces":
+			opts.spacesSet = true
+		}
+	})
 
 	identities, err := collectIdentities(opts.identity, opts.identitiesFile)
 	if err != nil {
@@ -194,22 +282,21 @@ func runSet(ctx context.Context, defaultConf string, args []string, out io.Write
 		return err
 	}
 
-	a, sg, err := bootstrapStore(ctx, opts.configPath)
+	handle, err := bootstrapStore(ctx, opts.configPath, opts.allowEmptyDB)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = a.Close(ctx)
-	}()
+	defer handle.close(ctx)
 
 	nowMs := uint64(max(1, time.Now().UnixMilli()))
+	var failures []string
 	for start := 0; start < len(identities); start += syncgrants.MaxBatchEntries {
 		chunk := identities[start:min(start+syncgrants.MaxBatchEntries, len(identities))]
 		entries := make([]*coordinatorproto.AccountGrantsEntry, len(chunk))
 		for i, id := range chunk {
 			rev := opts.revision
 			if rev == 0 {
-				storedRev, revErr := sg.StoredRevision(ctx, id, syncgrants.SourceAdmin)
+				storedRev, revErr := handle.grants.StoredRevision(ctx, id, syncgrants.SourceAdmin)
 				if revErr != nil {
 					return revErr
 				}
@@ -222,27 +309,32 @@ func runSet(ctx context.Context, defaultConf string, args []string, out io.Write
 				Revision: rev,
 			}
 		}
-		results, setErr := sg.Set(ctx, entries)
+		results, setErr := handle.grants.Set(ctx, entries)
 		if setErr != nil {
 			return setErr
 		}
 		for i, res := range results {
 			if res.Status != coordinatorproto.AccountGrantsStatus_GrantsApplied {
-				return fmt.Errorf("identity %s status %s (storedRevision=%d)",
-					chunk[i], res.Status.String(), res.StoredRevision)
+				failures = append(failures, fmt.Sprintf("identity %s status %s (storedRevision=%d)",
+					chunk[i], res.Status.String(), res.StoredRevision))
 			}
 		}
+	}
+	if len(failures) > 0 {
+		return fmt.Errorf("%d of %d entries not applied: %s",
+			len(failures), len(identities), strings.Join(failures, "; "))
 	}
 	fmt.Fprintf(out, "applied %s grants for %d account(s)\n", syncgrants.SourceAdmin, len(identities))
 	return nil
 }
 
-func runGet(ctx context.Context, defaultConf string, args []string, out io.Writer) error {
+func runGet(ctx context.Context, globals globalArgs, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("get", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	opts := getOptions{}
-	fs.StringVar(&opts.configPath, "c", defaultConf, "path to coordinator config file")
+	fs.StringVar(&opts.configPath, "c", globals.configPath, "path to coordinator config file")
 	fs.StringVar(&opts.identity, "identity", "", "account identity to inspect")
+	fs.BoolVar(&opts.allowEmptyDB, "allow-empty-db", globals.allowEmptyDB, "allow running when spaces collection is empty")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -257,15 +349,13 @@ func runGet(ctx context.Context, defaultConf string, args []string, out io.Write
 		return fmt.Errorf("invalid account identity %q", id)
 	}
 
-	a, sg, err := bootstrapStore(ctx, opts.configPath)
+	handle, err := bootstrapStore(ctx, opts.configPath, opts.allowEmptyDB)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = a.Close(ctx)
-	}()
+	defer handle.close(ctx)
 
-	rows, err := sg.Get(ctx, id)
+	rows, err := handle.grants.Get(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -278,29 +368,31 @@ func runGet(ctx context.Context, defaultConf string, args []string, out io.Write
 	return enc.Encode(views)
 }
 
-func runCohort(ctx context.Context, defaultConf string, args []string, out io.Writer) error {
+func runCohort(ctx context.Context, globals globalArgs, args []string, out io.Writer) error {
 	if len(args) == 0 {
 		return errors.New("cohort action required: expected snapshot, grant, apply, or drop")
 	}
 	switch args[0] {
 	case "snapshot":
-		return runCohortSnapshot(ctx, defaultConf, args[1:], out)
+		return runCohortSnapshot(ctx, globals, args[1:], out)
 	case "grant":
-		return runCohortGrantOnly(ctx, defaultConf, args[1:], out)
+		return runCohortGrantOnly(ctx, globals, args[1:], out)
 	case "apply":
-		return runCohortApply(ctx, defaultConf, args[1:], out)
+		return runCohortApply(ctx, globals, args[1:], out)
 	case "drop":
-		return runCohortDrop(ctx, defaultConf, args[1:], out)
+		return runCohortDrop(ctx, globals, args[1:], out)
 	default:
 		return fmt.Errorf("unknown cohort action %q: expected snapshot, grant, apply, or drop", args[0])
 	}
 }
 
-func runCohortSnapshot(ctx context.Context, defaultConf string, args []string, out io.Writer) error {
+func runCohortSnapshot(ctx context.Context, globals globalArgs, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("cohort snapshot", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var configPath string
-	fs.StringVar(&configPath, "c", defaultConf, "path to coordinator config file")
+	var allowEmptyDB bool
+	fs.StringVar(&configPath, "c", globals.configPath, "path to coordinator config file")
+	fs.BoolVar(&allowEmptyDB, "allow-empty-db", globals.allowEmptyDB, "allow running when spaces collection is empty")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -308,15 +400,13 @@ func runCohortSnapshot(ctx context.Context, defaultConf string, args []string, o
 		return fmt.Errorf("unexpected arguments: %v", fs.Args())
 	}
 
-	a, sg, err := bootstrapStore(ctx, configPath)
+	handle, err := bootstrapStore(ctx, configPath, allowEmptyDB)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = a.Close(ctx)
-	}()
+	defer handle.close(ctx)
 
-	res, err := sg.CohortSnapshot(ctx)
+	res, err := handle.grants.CohortSnapshot(ctx)
 	if err != nil {
 		return err
 	}
@@ -328,39 +418,17 @@ func runCohortSnapshot(ctx context.Context, defaultConf string, args []string, o
 	return nil
 }
 
-func runCohortGrantOnly(ctx context.Context, defaultConf string, args []string, out io.Writer) error {
-	configPath, validUntil, err := parseCohortGrantArgs("cohort grant", defaultConf, args)
+func runCohortGrantOnly(ctx context.Context, globals globalArgs, args []string, out io.Writer) error {
+	opts, validUntil, err := parseCohortGrantArgs("cohort grant", globals, args)
 	if err != nil {
 		return err
 	}
-	a, sg, err := bootstrapStore(ctx, configPath)
+	handle, err := bootstrapStore(ctx, opts.configPath, opts.allowEmptyDB)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = a.Close(ctx)
-	}()
-	applied, err := sg.CohortGrant(ctx, validUntil)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(out, "applied %s grants for %d cohort account(s)\n", syncgrants.SourceTransition, applied)
-	return nil
-}
-
-func runCohortApply(ctx context.Context, defaultConf string, args []string, out io.Writer) error {
-	configPath, validUntil, err := parseCohortGrantArgs("cohort apply", defaultConf, args)
-	if err != nil {
-		return err
-	}
-	a, sg, err := bootstrapStore(ctx, configPath)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = a.Close(ctx)
-	}()
-	applied, err := sg.CohortApply(ctx, validUntil)
+	defer handle.close(ctx)
+	applied, err := handle.grants.CohortGrant(ctx, validUntil)
 	if err != nil {
 		return err
 	}
@@ -368,31 +436,57 @@ func runCohortApply(ctx context.Context, defaultConf string, args []string, out 
 	return nil
 }
 
-func parseCohortGrantArgs(name, defaultConf string, args []string) (configPath string, validUntil uint64, err error) {
+func runCohortApply(ctx context.Context, globals globalArgs, args []string, out io.Writer) error {
+	opts, validUntil, err := parseCohortGrantArgs("cohort apply", globals, args)
+	if err != nil {
+		return err
+	}
+	handle, err := bootstrapStore(ctx, opts.configPath, opts.allowEmptyDB)
+	if err != nil {
+		return err
+	}
+	defer handle.close(ctx)
+	applied, err := handle.grants.CohortApply(ctx, validUntil)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "applied %s grants for %d cohort account(s)\n", syncgrants.SourceTransition, applied)
+	return nil
+}
+
+func parseCohortGrantArgs(name string, globals globalArgs, args []string) (opts cohortGrantOptions, validUntil uint64, err error) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	opts := cohortGrantOptions{}
-	fs.StringVar(&opts.configPath, "c", defaultConf, "path to coordinator config file")
+	fs.StringVar(&opts.configPath, "c", globals.configPath, "path to coordinator config file")
 	fs.StringVar(&opts.validUntil, "valid-until", "", "transition grant expiration as unix seconds or RFC3339")
 	fs.DurationVar(&opts.ttl, "ttl", 0, "transition grant duration from now (e.g. 2160h)")
+	fs.BoolVar(&opts.allowPast, "allow-past", false, "allow past --valid-until timestamps")
+	fs.BoolVar(&opts.allowEmptyDB, "allow-empty-db", globals.allowEmptyDB, "allow running when spaces collection is empty")
 	if err = fs.Parse(args); err != nil {
-		return "", 0, err
+		return cohortGrantOptions{}, 0, err
 	}
 	if fs.NArg() > 0 {
-		return "", 0, fmt.Errorf("unexpected arguments: %v", fs.Args())
+		return cohortGrantOptions{}, 0, fmt.Errorf("unexpected arguments: %v", fs.Args())
 	}
-	validUntil, err = parseValidUntil(opts.validUntil, opts.ttl, time.Now(), false)
+	validUntil, err = parseValidUntil(expiryOptions{
+		validUntil: opts.validUntil,
+		ttl:        opts.ttl,
+		allowClear: false,
+		allowPast:  opts.allowPast,
+	}, time.Now())
 	if err != nil {
-		return "", 0, err
+		return cohortGrantOptions{}, 0, err
 	}
-	return opts.configPath, validUntil, nil
+	return opts, validUntil, nil
 }
 
-func runCohortDrop(ctx context.Context, defaultConf string, args []string, out io.Writer) error {
+func runCohortDrop(ctx context.Context, globals globalArgs, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("cohort drop", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var configPath string
-	fs.StringVar(&configPath, "c", defaultConf, "path to coordinator config file")
+	var allowEmptyDB bool
+	fs.StringVar(&configPath, "c", globals.configPath, "path to coordinator config file")
+	fs.BoolVar(&allowEmptyDB, "allow-empty-db", globals.allowEmptyDB, "allow running when spaces collection is empty")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -400,15 +494,13 @@ func runCohortDrop(ctx context.Context, defaultConf string, args []string, out i
 		return fmt.Errorf("unexpected arguments: %v", fs.Args())
 	}
 
-	a, sg, err := bootstrapStore(ctx, configPath)
+	handle, err := bootstrapStore(ctx, configPath, allowEmptyDB)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = a.Close(ctx)
-	}()
+	defer handle.close(ctx)
 
-	if err = sg.CohortDrop(ctx); err != nil {
+	if err = handle.grants.CohortDrop(ctx); err != nil {
 		return err
 	}
 	fmt.Fprintln(out, "dropped transition cohort")
@@ -464,12 +556,17 @@ func collectIdentities(single, filePath string) ([]string, error) {
 
 func buildAdminGrants(opts setOptions, now time.Time) ([]*authproto.Grant, error) {
 	if opts.clear {
-		if opts.validUntil != "" || opts.ttl != 0 {
-			return nil, errors.New("cannot combine --clear with --valid-until or --ttl")
+		if opts.validUntil != "" || opts.ttl != 0 || opts.permsSet || opts.spacesSet || opts.spaces != "" {
+			return nil, errors.New("cannot combine --clear with --valid-until, --ttl, --perms, or --spaces")
 		}
 		return nil, nil
 	}
-	validUntil, err := parseValidUntil(opts.validUntil, opts.ttl, now, true)
+	validUntil, err := parseValidUntil(expiryOptions{
+		validUntil: opts.validUntil,
+		ttl:        opts.ttl,
+		allowClear: true,
+		allowPast:  opts.allowPast,
+	}, now)
 	if err != nil {
 		return nil, err
 	}
@@ -506,39 +603,57 @@ func buildAdminGrants(opts setOptions, now time.Time) ([]*authproto.Grant, error
 	return []*authproto.Grant{g}, nil
 }
 
-func parseValidUntil(validUntilFlag string, ttlFlag time.Duration, now time.Time, allowClear bool) (uint64, error) {
-	if validUntilFlag != "" && ttlFlag != 0 {
+func parseValidUntil(opts expiryOptions, now time.Time) (uint64, error) {
+	if opts.validUntil != "" && opts.ttl != 0 {
 		return 0, errors.New("cannot combine --valid-until and --ttl")
 	}
-	if validUntilFlag == "" && ttlFlag == 0 {
-		if allowClear {
+	if opts.validUntil == "" && opts.ttl == 0 {
+		if opts.allowClear {
 			return 0, errors.New("either --valid-until, --ttl, or --clear is required")
 		}
 		return 0, errors.New("either --valid-until or --ttl is required")
 	}
-	if ttlFlag != 0 {
-		if ttlFlag <= 0 {
+	nowUnix := uint64(max(0, now.Unix()))
+	if opts.ttl != 0 {
+		if opts.ttl <= 0 {
 			return 0, errors.New("--ttl must be > 0")
 		}
-		ts := now.Add(ttlFlag).Unix()
+		ts := now.Add(opts.ttl).Unix()
 		if ts <= 0 {
 			return 0, errors.New("computed --ttl expiration must be > 0")
 		}
-		return uint64(ts), nil
-	}
-	if v, err := strconv.ParseUint(validUntilFlag, 10, 64); err == nil {
-		if v == 0 {
-			return 0, errors.New("--valid-until must be > 0")
+		v := uint64(ts)
+		if v >= maxValidUntilUnix {
+			return 0, fmt.Errorf("computed --ttl expiration %d must be < %d (2100-01-01T00:00:00Z)", v, maxValidUntilUnix)
 		}
 		return v, nil
 	}
-	if tm, err := time.Parse(time.RFC3339Nano, validUntilFlag); err == nil {
+	if v, err := strconv.ParseUint(opts.validUntil, 10, 64); err == nil {
+		if v == 0 {
+			return 0, errors.New("--valid-until must be > 0")
+		}
+		if v >= maxValidUntilUnix {
+			return 0, fmt.Errorf("invalid --valid-until %d: must be < %d (2100-01-01T00:00:00Z)", v, maxValidUntilUnix)
+		}
+		if !opts.allowPast && v <= nowUnix {
+			return 0, fmt.Errorf("invalid --valid-until %d: timestamp must be in the future (pass --allow-past to override)", v)
+		}
+		return v, nil
+	}
+	if tm, err := time.Parse(time.RFC3339Nano, opts.validUntil); err == nil {
 		if tm.Unix() <= 0 {
 			return 0, errors.New("--valid-until timestamp must be after unix epoch")
 		}
-		return uint64(tm.Unix()), nil
+		v := uint64(tm.Unix())
+		if v >= maxValidUntilUnix {
+			return 0, fmt.Errorf("invalid --valid-until %q: must be before 2100-01-01T00:00:00Z", opts.validUntil)
+		}
+		if !opts.allowPast && v <= nowUnix {
+			return 0, fmt.Errorf("invalid --valid-until %q: timestamp must be in the future (pass --allow-past to override)", opts.validUntil)
+		}
+		return v, nil
 	}
-	return 0, fmt.Errorf("invalid --valid-until %q: expected unix seconds or RFC3339 timestamp", validUntilFlag)
+	return 0, fmt.Errorf("invalid --valid-until %q: expected unix seconds or RFC3339 timestamp", opts.validUntil)
 }
 
 func toRowView(r syncgrants.StoredGrants) rowView {

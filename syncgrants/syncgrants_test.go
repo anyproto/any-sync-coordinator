@@ -17,6 +17,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"github.com/anyproto/any-sync-coordinator/db"
 )
@@ -146,6 +147,11 @@ func TestConfigValidationAndMetrics(t *testing.T) {
 		assert.Equal(t, 24*time.Hour, Config{EmptyRetryAfter: 48 * time.Hour}.EffectiveEmptyRetryAfter())
 		assert.Equal(t, 2*time.Hour, Config{EmptyRetryAfter: 2 * time.Hour}.EffectiveEmptyRetryAfter())
 		assert.Equal(t, time.Minute, Config{ReceiptCacheTTL: 5 * time.Minute}.EffectiveReceiptCacheTTL())
+		assert.Equal(t, 10*time.Second, Config{MaxReceiptPeriod: 10 * time.Second}.EffectiveReceiptCacheTTL())
+		assert.Equal(t, 10*time.Second, Config{MaxReceiptPeriod: 10 * time.Second, ReceiptCacheTTL: 45 * time.Second}.EffectiveReceiptCacheTTL())
+		assert.Equal(t, 2*time.Minute, Config{}.EffectiveLimiterTTL())
+		assert.Equal(t, 5*time.Minute, Config{ReceiptRate: 0.01, ReceiptBurst: 3}.EffectiveLimiterTTL())
+		assert.Equal(t, 24*time.Hour, Config{ReceiptRate: 1e-9, ReceiptBurst: 10}.EffectiveLimiterTTL())
 	})
 
 	t.Run("invalid configs fail closed", func(t *testing.T) {
@@ -156,6 +162,58 @@ func TestConfigValidationAndMetrics(t *testing.T) {
 			{
 				name: "mode typo",
 				cfg:  Config{Mode: "grant"},
+			},
+			{
+				name: "enforced with default open mode",
+				cfg:  Config{Enforced: true},
+			},
+			{
+				name: "enforced with explicit open mode",
+				cfg:  Config{Mode: ModeOpen, Enforced: true},
+			},
+			{
+				name: "whitespace collName",
+				cfg:  Config{CollName: "  "},
+			},
+			{
+				name: "whitespace cohortCollName",
+				cfg:  Config{CohortCollName: "\t"},
+			},
+			{
+				name: "collName equals cohortCollName",
+				cfg:  Config{CollName: "sameGrantsColl", CohortCollName: "sameGrantsColl"},
+			},
+			{
+				name: "collName equals default cohortCollName",
+				cfg:  Config{CollName: "accountGrantsCohort"},
+			},
+			{
+				name: "cohortCollName equals default collName",
+				cfg:  Config{CohortCollName: "accountGrants"},
+			},
+			{
+				name: "collName starts with system.",
+				cfg:  Config{CollName: "system.grants"},
+			},
+			{
+				name: "cohortCollName starts with system.",
+				cfg:  Config{CohortCollName: "SYSTEM.cohort"},
+			},
+			{
+				name: "collName collides with spaces",
+				cfg:  Config{CollName: "spaces"},
+			},
+			{
+				name: "cohortCollName collides with deletionLog",
+				cfg:  Config{CohortCollName: "deletionLog"},
+			},
+			{
+				name: "collName collides with nodeconf lowercase",
+				cfg:  Config{CollName: "nodeconf"},
+			},
+			{
+				name: "cohortCollName collides with settings",
+				cfg:  Config{CohortCollName: "settings"},
 			},
 			{
 				name: "negative maxReceiptPeriod",
@@ -244,6 +302,30 @@ func TestConfigValidationAndMetrics(t *testing.T) {
 		assert.Equal(t, 0.0, readGaugeValue(t, fxGrants.metric.Registry(), "coordinator_sync_grants_mode", map[string]string{"mode": "open"}))
 		assert.Equal(t, 1.0, readGaugeValue(t, fxGrants.metric.Registry(), "coordinator_sync_grants_mode", map[string]string{"mode": "grants"}))
 		assert.Equal(t, 1.0, readGaugeValue(t, fxGrants.metric.Registry(), "coordinator_sync_grants_enforced", nil))
+	})
+
+	t.Run("strict YAML decoding rejects unknown keys and reserved collisions", func(t *testing.T) {
+		for _, reserved := range []string{
+			"spaces", "deletionLog", "inboxMessages", "invites", "identities",
+			"fileUsage", "nodeConf", "nodeconf", "aclEventLog", "log", "settings",
+			"accountLimit", "identityRepo", "childSpacesLock",
+		} {
+			require.Error(t, Config{CollName: reserved}.Validate(), "collName=%s", reserved)
+			require.Error(t, Config{CohortCollName: reserved}.Validate(), "cohortCollName=%s", reserved)
+		}
+
+		var emptyCfg Config
+		require.NoError(t, yaml.Unmarshal([]byte("null\n"), &emptyCfg))
+		require.NoError(t, emptyCfg.Validate())
+
+		for _, rawYAML := range []string{
+			"unknownKey: 1\n",
+			"mode: grants\ndefaultGrant:\n  unknownDefaultField: true\n",
+			"mode: grants\nproviders:\n  - peerIds: [p1]\n    sources: [pp]\n    extra: bad\n",
+		} {
+			var cfg Config
+			require.Error(t, yaml.Unmarshal([]byte(rawYAML), &cfg), "yaml:\n%s", rawYAML)
+		}
 	})
 }
 
