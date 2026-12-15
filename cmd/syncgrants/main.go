@@ -69,6 +69,7 @@ type adminBatchArgs struct {
 	nowMs      uint64
 	chunkSize  int
 }
+
 type getOptions struct {
 	configPath   string
 	identity     string
