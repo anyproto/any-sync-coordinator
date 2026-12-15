@@ -97,7 +97,7 @@ func (s *syncGrants) IssueReceipt(ctx context.Context, networkKey crypto.PrivKey
 		return nil, err
 	}
 	identity := accountPubKey.Account()
-	allowed, err := s.allowReceiptRequest(ctx, identity)
+	allowed, err := s.allowReceiptRequest(identity)
 	if err != nil {
 		return nil, err
 	}
@@ -108,8 +108,8 @@ func (s *syncGrants) IssueReceipt(ctx context.Context, networkKey crypto.PrivKey
 	return s.getOrLoadReceipt(ctx, networkKey, accountPubKey, identity)
 }
 
-func (s *syncGrants) allowReceiptRequest(ctx context.Context, identity string) (bool, error) {
-	obj, err := s.limiterCache.Get(context.WithoutCancel(ctx), identity)
+func (s *syncGrants) allowReceiptRequest(identity string) (bool, error) {
+	obj, err := s.limiterCache.Get(context.Background(), identity)
 	if err != nil {
 		return false, err
 	}
@@ -131,7 +131,6 @@ func (s *syncGrants) getOrLoadReceipt(ctx context.Context, networkKey crypto.Pri
 	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
 
-	noCancelCtx := context.WithoutCancel(ctx)
 	for attempt := range maxReceiptLoadAttempts {
 		obj, err := s.receiptCache.Get(callCtx, identity)
 		if err != nil {
@@ -148,7 +147,7 @@ func (s *syncGrants) getOrLoadReceipt(ctx context.Context, networkKey crypto.Pri
 		invalidated := cr.invFlag != nil && cr.invFlag.Load()
 		if valid && (!invalidated || attempt == maxReceiptLoadAttempts-1) {
 			if invalidated {
-				_, _ = s.receiptCache.RemoveSame(noCancelCtx, identity, cr)
+				_, _ = s.receiptCache.RemoveSame(context.Background(), identity, cr)
 			}
 			if cr.fresh.CompareAndSwap(true, false) {
 				if cr.granted {
@@ -165,7 +164,7 @@ func (s *syncGrants) getOrLoadReceipt(ctx context.Context, networkKey crypto.Pri
 				RetryAfter: cr.retryAfter,
 			}, nil
 		}
-		_, _ = s.receiptCache.RemoveSame(noCancelCtx, identity, cr)
+		_, _ = s.receiptCache.RemoveSame(context.Background(), identity, cr)
 	}
 	return nil, coordinatorproto.ErrUnexpected
 }
@@ -196,10 +195,6 @@ func (s *syncGrants) loadReceipt(ctx context.Context, identity string) (ocache.O
 		}
 	}()
 
-	if s.onLoadReceipt != nil {
-		s.onLoadReceipt()
-	}
-
 	select {
 	case s.signSem <- struct{}{}:
 		defer func() { <-s.signSem }()
@@ -207,11 +202,13 @@ func (s *syncGrants) loadReceipt(ctx context.Context, identity string) (ocache.O
 		return nil, ctx.Err()
 	}
 
-	nowTime := s.now()
-	now := uint64(max(0, nowTime.Unix()))
+	now := uint64(max(0, s.now().Unix()))
 	computed, err := s.computeReceiptGrants(ctx, identity, now)
 	if err != nil {
 		return nil, err
+	}
+	if s.onLoadReceipt != nil {
+		s.onLoadReceipt()
 	}
 
 	raw, err := auth.IssueReceipt(args.networkKey, auth.ReceiptParams{
@@ -225,7 +222,7 @@ func (s *syncGrants) loadReceipt(ctx context.Context, identity string) (ocache.O
 	}
 
 	cr := &cachedReceipt{
-		expiresAt:  nowTime.Add(s.receiptCacheTTL),
+		expiresAt:  s.now().Add(s.receiptCacheTTL),
 		onClose:    func() { s.untrackReceiptLoad(identity, invFlag) },
 		invFlag:    invFlag,
 		networkId:  args.networkKey.GetPublic().Network(),

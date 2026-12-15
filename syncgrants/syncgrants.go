@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/metric"
@@ -106,11 +108,12 @@ type syncGrants struct {
 	mode             string
 	conf             Config
 	invMu            sync.Mutex
-	maxReceiptPeriod time.Duration
-	emptyRetryAfter  time.Duration
-	receiptCacheTTL  time.Duration
-	receiptRate      rate.Limit
-	receiptBurst     int
+	maxReceiptPeriod     time.Duration
+	emptyRetryAfter      time.Duration
+	receiptCacheTTL      time.Duration
+	observeLookupTimeout time.Duration
+	receiptRate          rate.Limit
+	receiptBurst         int
 }
 
 func (s *syncGrants) Name() string {
@@ -147,6 +150,7 @@ func (s *syncGrants) Init(a *app.App) error {
 	s.maxReceiptPeriod = s.conf.EffectiveMaxReceiptPeriod()
 	s.emptyRetryAfter = s.conf.EffectiveEmptyRetryAfter()
 	s.receiptCacheTTL = s.conf.EffectiveReceiptCacheTTL()
+	s.observeLookupTimeout = defaultObserveLookupTimeout
 	s.receiptRate = rate.Limit(s.conf.EffectiveReceiptRate())
 	s.receiptBurst = s.conf.EffectiveReceiptBurst()
 	s.signSem = make(chan struct{}, s.conf.EffectiveMaxSignConcurrency())
@@ -332,14 +336,21 @@ func (s *syncGrants) Set(ctx context.Context, entries []*coordinatorproto.Accoun
 
 	now := s.now().UTC()
 	for i, e := range entries {
-		if e == nil || e.Source == "" || !IsValidAccountIdentity(e.Identity) {
+		if e == nil || e.Source == "" {
+			results[i] = &coordinatorproto.AccountGrantsResult{
+				Status: coordinatorproto.AccountGrantsStatus_GrantsInvalid,
+			}
+			continue
+		}
+		accountBytes, validIdentity := decodeAccountBytes(e.Identity)
+		if !validIdentity {
 			results[i] = &coordinatorproto.AccountGrantsResult{
 				Status: coordinatorproto.AccountGrantsStatus_GrantsInvalid,
 			}
 			continue
 		}
 		key := entryKey{identity: e.Identity, source: e.Source}
-		if counts[key] > 1 || e.Revision == 0 || !validateGrants(e.Grants) {
+		if counts[key] > 1 || e.Revision == 0 || !validateGrants(e.Grants) || !entryFitsReceiptSize(accountBytes, e.Grants) {
 			storedRev, revErr := s.StoredRevision(ctx, e.Identity, e.Source)
 			if revErr != nil {
 				return nil, revErr
@@ -350,7 +361,7 @@ func (s *syncGrants) Set(ctx context.Context, entries []*coordinatorproto.Accoun
 			}
 			continue
 		}
-		res, applyErr := s.applyEntry(ctx, e, now)
+		res, applyErr := s.applyEntry(ctx, e, accountBytes, now)
 		if applyErr != nil {
 			return nil, applyErr
 		}
@@ -407,21 +418,74 @@ func (s *syncGrants) collection() *mongo.Collection {
 	return s.coll
 }
 
-func (s *syncGrants) applyEntry(ctx context.Context, entry *coordinatorproto.AccountGrantsEntry, now time.Time) (res *coordinatorproto.AccountGrantsResult, err error) {
-	coll := s.collection()
-	filter := bson.D{
-		{Key: "identity", Value: entry.Identity},
-		{Key: "source", Value: entry.Source},
+type applyAccountState struct {
+	otherGrants []*authproto.Grant
+	stored      accountGrantsDoc
+	hasStored   bool
+}
+
+func (s *syncGrants) loadAccountState(ctx context.Context, identity, source string) (state applyAccountState, err error) {
+	cur, err := s.collection().Find(ctx, bson.D{{Key: "identity", Value: identity}})
+	if err != nil {
+		return applyAccountState{}, err
 	}
+	defer func() {
+		_ = cur.Close(ctx)
+	}()
+	for cur.Next(ctx) {
+		var doc accountGrantsDoc
+		if err = cur.Decode(&doc); err != nil {
+			return applyAccountState{}, err
+		}
+		if doc.Source == source {
+			state.stored = doc
+			state.hasStored = true
+			continue
+		}
+		state.otherGrants = append(state.otherGrants, doc.toProtoGrants()...)
+	}
+	if err = cur.Err(); err != nil {
+		return applyAccountState{}, err
+	}
+	return state, nil
+}
+
+func (s *syncGrants) mergedGrantsFitReceipt(accountBytes []byte, otherGrants, entryGrants []*authproto.Grant, now time.Time) bool {
+	if len(entryGrants) == 0 || len(otherGrants) == 0 {
+		return true
+	}
+	nowUnix := uint64(max(0, now.Unix()))
+	maxValidUntil := nowUnix + uint64(s.conf.EffectiveMaxReceiptPeriod()/time.Second)
+	combined := slices.Concat(otherGrants, entryGrants)
+	merged := auth.MergeGrants(combined, nowUnix, maxValidUntil)
+	if len(merged) == 0 {
+		return true
+	}
+	var receiptValidUntil uint64
+	for _, g := range merged {
+		receiptValidUntil = max(receiptValidUntil, g.ValidUntil)
+	}
+	return grantsFitMaxReceiptSize(accountBytes, merged, receiptValidUntil)
+}
+
+func (s *syncGrants) applyEntry(ctx context.Context, entry *coordinatorproto.AccountGrantsEntry, accountBytes []byte, now time.Time) (res *coordinatorproto.AccountGrantsResult, err error) {
+	coll := s.collection()
 	doc := newAccountGrantsDoc(entry, now)
 
 	for {
 		if err = ctx.Err(); err != nil {
 			return nil, err
 		}
-		var stored accountGrantsDoc
-		err = coll.FindOne(ctx, filter).Decode(&stored)
-		if errors.Is(err, mongo.ErrNoDocuments) {
+		state, loadErr := s.loadAccountState(ctx, entry.Identity, entry.Source)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if !state.hasStored {
+			if !s.mergedGrantsFitReceipt(accountBytes, state.otherGrants, entry.Grants, now) {
+				return &coordinatorproto.AccountGrantsResult{
+					Status: coordinatorproto.AccountGrantsStatus_GrantsInvalid,
+				}, nil
+			}
 			_, insErr := coll.InsertOne(ctx, doc)
 			if insErr == nil {
 				s.invalidateReceipt(entry.Identity)
@@ -435,11 +499,8 @@ func (s *syncGrants) applyEntry(ctx context.Context, entry *coordinatorproto.Acc
 			}
 			return nil, insErr
 		}
-		if err != nil {
-			return nil, err
-		}
 
-		storedRev := uint64(stored.Revision)
+		storedRev := uint64(state.stored.Revision)
 		if storedRev > entry.Revision {
 			return &coordinatorproto.AccountGrantsResult{
 				Status:         coordinatorproto.AccountGrantsStatus_GrantsStale,
@@ -448,7 +509,7 @@ func (s *syncGrants) applyEntry(ctx context.Context, entry *coordinatorproto.Acc
 		}
 		if storedRev == entry.Revision {
 			status := coordinatorproto.AccountGrantsStatus_GrantsConflict
-			if grantsEqual(stored.toProtoGrants(), entry.Grants) {
+			if grantsEqual(state.stored.toProtoGrants(), entry.Grants) {
 				status = coordinatorproto.AccountGrantsStatus_GrantsApplied
 				s.invalidateReceipt(entry.Identity)
 			}
@@ -457,11 +518,17 @@ func (s *syncGrants) applyEntry(ctx context.Context, entry *coordinatorproto.Acc
 				StoredRevision: storedRev,
 			}, nil
 		}
+		if !s.mergedGrantsFitReceipt(accountBytes, state.otherGrants, entry.Grants, now) {
+			return &coordinatorproto.AccountGrantsResult{
+				Status:         coordinatorproto.AccountGrantsStatus_GrantsInvalid,
+				StoredRevision: storedRev,
+			}, nil
+		}
 
 		updRes, updErr := coll.UpdateOne(ctx, bson.D{
 			{Key: "identity", Value: entry.Identity},
 			{Key: "source", Value: entry.Source},
-			{Key: "revision", Value: stored.Revision},
+			{Key: "revision", Value: state.stored.Revision},
 		}, bson.D{{Key: "$set", Value: bson.D{
 			{Key: "grants", Value: doc.Grants},
 			{Key: "revision", Value: doc.Revision},
@@ -579,14 +646,43 @@ func newGrantDoc(g *authproto.Grant) grantDoc {
 
 // IsValidAccountIdentity reports whether identity is a canonically encoded Anytype account address.
 func IsValidAccountIdentity(identity string) bool {
+	_, ok := decodeAccountBytes(identity)
+	return ok
+}
+
+func decodeAccountBytes(identity string) ([]byte, bool) {
 	if identity == "" {
-		return false
+		return nil, false
 	}
 	pk, err := crypto.DecodeAccountAddress(identity)
-	if err != nil || pk == nil {
-		return false
+	if err != nil || pk == nil || pk.Account() != identity {
+		return nil, false
 	}
-	return pk.Account() == identity
+	raw, err := pk.Marshall()
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	return raw, true
+}
+
+func entryFitsReceiptSize(accountBytes []byte, grants []*authproto.Grant) bool {
+	if len(grants) == 0 {
+		return true
+	}
+	normalized := make([]*authproto.Grant, len(grants))
+	for i, g := range grants {
+		cp := *g
+		if cp.ValidUntil == 0 {
+			cp.ValidUntil = 1
+		}
+		normalized[i] = &cp
+	}
+	merged := auth.MergeGrants(normalized, 0, math.MaxUint64)
+	var maxValidUntil uint64
+	for _, g := range merged {
+		maxValidUntil = max(maxValidUntil, g.ValidUntil)
+	}
+	return grantsFitMaxReceiptSize(accountBytes, merged, maxValidUntil)
 }
 
 func validateGrants(grants []*authproto.Grant) bool {

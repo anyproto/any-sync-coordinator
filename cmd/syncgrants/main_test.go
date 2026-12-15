@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,6 +20,30 @@ import (
 
 	"github.com/anyproto/any-sync-coordinator/spacestatus"
 )
+
+type stubBatchStore struct {
+	errOnCall int
+	calls     int
+}
+
+func (s *stubBatchStore) StoredRevision(_ context.Context, _ string, _ string) (uint64, error) {
+	return 0, nil
+}
+
+func (s *stubBatchStore) Set(_ context.Context, entries []*coordinatorproto.AccountGrantsEntry) ([]*coordinatorproto.AccountGrantsResult, error) {
+	s.calls++
+	if s.calls == s.errOnCall {
+		return nil, assert.AnError
+	}
+	res := make([]*coordinatorproto.AccountGrantsResult, len(entries))
+	for i := range entries {
+		res[i] = &coordinatorproto.AccountGrantsResult{
+			Status:         coordinatorproto.AccountGrantsStatus_GrantsStale,
+			StoredRevision: 99,
+		}
+	}
+	return res, nil
+}
 
 func newTestConfigFile(t *testing.T, seedSpace bool) (cfgPath, dbName string) {
 	t.Helper()
@@ -321,5 +346,21 @@ func TestCLI_FlagValidationBatchReportingAndEmptyDBGuard(t *testing.T) {
 		require.NoError(t, run(ctx, []string{"-c", cfgPath, "set", "--allow-empty-db", "--identity", alice, "--ttl", "1h"}, &out))
 		out.Reset()
 		require.NoError(t, run(ctx, []string{"--allow-empty-db", "-c", cfgPath, "get", "--identity", alice}, &out))
+	})
+
+	t.Run("prints earlier chunk non-Applied item failures before returning a later chunk DB error", func(t *testing.T) {
+		var out bytes.Buffer
+		store := &stubBatchStore{errOnCall: 2}
+		err := applyAdminBatches(ctx, store, adminBatchArgs{
+			out:        &out,
+			identities: []string{alice, bob},
+			revision:   10,
+			nowMs:      100,
+			chunkSize:  1,
+		})
+		require.ErrorIs(t, err, assert.AnError)
+		assert.Contains(t, err.Error(), alice)
+		assert.Contains(t, out.String(), alice)
+		assert.Contains(t, out.String(), "GrantsStale")
 	})
 }
