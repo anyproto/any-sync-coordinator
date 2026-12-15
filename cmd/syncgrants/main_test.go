@@ -161,6 +161,12 @@ func TestCLI_FlagValidationBatchReportingAndEmptyDBGuard(t *testing.T) {
 		err = run(ctx, []string{"-c", cfgPath, "set", "--identity", alice, "--valid-until", "2100-01-01T00:00:00Z"}, &out)
 		require.ErrorContains(t, err, "2100-01-01")
 
+		// Sub-second or negative --ttl values are rejected so expiration never truncates to now.
+		err = run(ctx, []string{"-c", cfgPath, "set", "--identity", alice, "--ttl", "500ms"}, &out)
+		require.ErrorContains(t, err, ">= 1s")
+		err = run(ctx, []string{"-c", cfgPath, "set", "--identity", alice, "--ttl", "-5s"}, &out)
+		require.ErrorContains(t, err, ">= 1s")
+
 		// --allow-past permits past timestamps for tests while still enforcing < year 2100.
 		err = run(ctx, []string{"-c", cfgPath, "set", "--identity", alice, "--valid-until", "1700000000", "--allow-past"}, &out)
 		require.NoError(t, err)

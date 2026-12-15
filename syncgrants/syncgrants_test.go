@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -232,6 +233,22 @@ func TestConfigValidationAndMetrics(t *testing.T) {
 				cfg:  Config{ReceiptCacheTTL: -time.Second},
 			},
 			{
+				name: "negative receiptRate",
+				cfg:  Config{ReceiptRate: -0.5},
+			},
+			{
+				name: "NaN receiptRate",
+				cfg:  Config{ReceiptRate: math.NaN()},
+			},
+			{
+				name: "+Inf receiptRate",
+				cfg:  Config{ReceiptRate: math.Inf(1)},
+			},
+			{
+				name: "-Inf receiptRate",
+				cfg:  Config{ReceiptRate: math.Inf(-1)},
+			},
+			{
 				name: "reserved source admin in providers",
 				cfg: Config{
 					Providers: []ProviderConfig{{PeerIds: []string{"peer1"}, Sources: []string{SourceAdmin}}},
@@ -317,6 +334,16 @@ func TestConfigValidationAndMetrics(t *testing.T) {
 		var emptyCfg Config
 		require.NoError(t, yaml.Unmarshal([]byte("null\n"), &emptyCfg))
 		require.NoError(t, emptyCfg.Validate())
+
+		for _, nonFiniteYAML := range []string{
+			"receiptRate: .nan\n",
+			"receiptRate: .inf\n",
+			"receiptRate: -.inf\n",
+		} {
+			var cfg Config
+			require.NoError(t, yaml.Unmarshal([]byte(nonFiniteYAML), &cfg))
+			require.Error(t, cfg.Validate(), "yaml:\n%s", nonFiniteYAML)
+		}
 
 		for _, rawYAML := range []string{
 			"unknownKey: 1\n",
