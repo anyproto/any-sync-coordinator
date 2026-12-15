@@ -456,49 +456,75 @@ func validateCollName(field, name string) error {
 }
 
 func decodeKnownFields[T any](node *yaml.Node, allowed []string, typeName string, dst *T) error {
-	target := node
-	for target != nil && target.Kind == yaml.AliasNode {
-		target = target.Alias
+	target, err := resolveAlias(node)
+	if err != nil {
+		return err
 	}
 	if target == nil || (target.Kind == yaml.ScalarNode && target.ShortTag() == "!!null") {
 		var zero T
 		*dst = zero
 		return nil
 	}
-	if err := validateMappingKeys(target, allowed, typeName); err != nil {
+	if err := validateMappingKeys(target, allowed, typeName, nil); err != nil {
 		return err
 	}
 	return node.Decode(dst)
 }
 
-func validateMappingKeys(node *yaml.Node, allowed []string, typeName string) error {
+func resolveAlias(node *yaml.Node) (*yaml.Node, error) {
+	var seen map[*yaml.Node]bool
 	for node != nil && node.Kind == yaml.AliasNode {
+		if seen == nil {
+			seen = make(map[*yaml.Node]bool)
+		}
+		if seen[node] {
+			return nil, fmt.Errorf("yaml: line %d: cyclic alias", node.Line)
+		}
+		seen[node] = true
 		node = node.Alias
+	}
+	return node, nil
+}
+
+func validateMappingKeys(node *yaml.Node, allowed []string, typeName string, seen map[*yaml.Node]bool) error {
+	var err error
+	node, err = resolveAlias(node)
+	if err != nil {
+		return err
 	}
 	if node == nil || node.Kind != yaml.MappingNode {
 		return nil
 	}
+	if seen[node] {
+		return fmt.Errorf("yaml: line %d: cyclic merge in type %s", node.Line, typeName)
+	}
+	if seen == nil {
+		seen = make(map[*yaml.Node]bool)
+	}
+	seen[node] = true
+	defer delete(seen, node)
+
 	for i := 0; i+1 < len(node.Content); i += 2 {
-		keyNode := node.Content[i]
-		valNode := node.Content[i+1]
-		for keyNode != nil && keyNode.Kind == yaml.AliasNode {
-			keyNode = keyNode.Alias
+		keyNode, keyErr := resolveAlias(node.Content[i])
+		if keyErr != nil {
+			return keyErr
 		}
+		valNode := node.Content[i+1]
 		if keyNode == nil {
 			continue
 		}
 		if keyNode.ShortTag() == "!!merge" {
-			target := valNode
-			for target != nil && target.Kind == yaml.AliasNode {
-				target = target.Alias
+			target, targetErr := resolveAlias(valNode)
+			if targetErr != nil {
+				return targetErr
 			}
 			if target != nil && target.Kind == yaml.SequenceNode {
 				for _, item := range target.Content {
-					if err := validateMappingKeys(item, allowed, typeName); err != nil {
+					if err := validateMappingKeys(item, allowed, typeName, seen); err != nil {
 						return err
 					}
 				}
-			} else if err := validateMappingKeys(target, allowed, typeName); err != nil {
+			} else if err := validateMappingKeys(target, allowed, typeName, seen); err != nil {
 				return err
 			}
 			continue

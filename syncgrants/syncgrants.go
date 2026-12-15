@@ -400,12 +400,6 @@ func (s *syncGrants) collection() *mongo.Collection {
 	return s.coll
 }
 
-type applyAccountState struct {
-	otherGrants []*authproto.Grant
-	stored      accountGrantsDoc
-	hasStored   bool
-}
-
 func (s *syncGrants) loadAccountState(ctx context.Context, identity, source string) (state applyAccountState, err error) {
 	cur, err := s.collection().Find(ctx, bson.D{{Key: "identity", Value: identity}})
 	if err != nil {
@@ -578,6 +572,12 @@ func (g grantDoc) toProtoGrant() *authproto.Grant {
 		}
 	}
 	return out
+}
+
+type applyAccountState struct {
+	otherGrants []*authproto.Grant
+	stored      accountGrantsDoc
+	hasStored   bool
 }
 
 type entryKey struct {

@@ -367,6 +367,8 @@ func TestConfigValidationAndMetrics(t *testing.T) {
 			"unknownKey: 1\n",
 			"mode: grants\ndefaultGrant:\n  unknownDefaultField: true\n",
 			"mode: grants\nproviders:\n  - peerIds: [p1]\n    sources: [pp]\n    extra: bad\n",
+			"&loop\n<<: *loop\n",
+			"&loop\n<<: [*loop]\n",
 		} {
 			var cfg Config
 			require.Error(t, yaml.Unmarshal([]byte(rawYAML), &cfg), "yaml:\n%s", rawYAML)
