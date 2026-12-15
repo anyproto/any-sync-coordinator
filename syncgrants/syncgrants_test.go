@@ -677,4 +677,29 @@ func TestSet_MaxReceiptSizeGuard(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, res, 1)
 	assert.Equal(t, coordinatorproto.AccountGrantsStatus_GrantsApplied, res[0].Status)
+
+	// 5. Same 60 space IDs across two sources with different permissions and different future expirations beyond
+	// maxReceiptPeriod (48h vs 72h) will split into two 60-space grants later -> rejected uncapped as GrantsInvalid.
+	bob := newAccountIdentity(t)
+	shared60 := makeSpaces("shared", 60)
+	exp48h := uint64(time.Now().Add(48 * time.Hour).Unix())
+	exp72h := uint64(time.Now().Add(72 * time.Hour).Unix())
+
+	res, err = fx.Set(ctx, []*coordinatorproto.AccountGrantsEntry{{
+		Identity: bob,
+		Source:   SourceAdmin,
+		Revision: 1,
+		Grants:   []*authproto.Grant{spacesGrant(exp48h, shared60, authproto.Permission_SyncWrite)},
+	}})
+	require.NoError(t, err)
+	require.Equal(t, coordinatorproto.AccountGrantsStatus_GrantsApplied, res[0].Status)
+
+	res, err = fx.Set(ctx, []*coordinatorproto.AccountGrantsEntry{{
+		Identity: bob,
+		Source:   SourcePP,
+		Revision: 1,
+		Grants:   []*authproto.Grant{spacesGrant(exp72h, shared60, authproto.Permission_FileWrite)},
+	}})
+	require.NoError(t, err)
+	assert.Equal(t, coordinatorproto.AccountGrantsStatus_GrantsInvalid, res[0].Status)
 }
