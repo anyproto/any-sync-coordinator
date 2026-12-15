@@ -450,6 +450,9 @@ func (c *coordinator) AccountLimitsSet(ctx context.Context, req *coordinatorprot
 }
 
 func (c *coordinator) AclAddRecord(ctx context.Context, spaceId string, payload []byte) (result *consensusproto.RawRecordWithId, err error) {
+	if err = c.checkAclAddRecordWrite(ctx, spaceId); err != nil {
+		return nil, err
+	}
 	peerId, err := peer.CtxPeerId(ctx)
 	if err != nil {
 		return nil, err
@@ -606,8 +609,15 @@ func (c *coordinator) AclGetRecords(ctx context.Context, spaceId, aclHead string
 }
 
 func (c *coordinator) MakeSpaceShareable(ctx context.Context, spaceId string) (err error) {
-	pubKey, err := peer.CtxPubKey(ctx)
-	if err != nil {
+	var identity string
+	pubKey, pubKeyErr := peer.CtxPubKey(ctx)
+	if pubKeyErr == nil {
+		identity = pubKey.Account()
+	}
+	if err = c.syncGrants.CheckWrite(ctx, identity, spaceId, syncgrants.OpSpaceMakeShareable); err != nil {
+		return err
+	}
+	if pubKeyErr != nil {
 		return coordinatorproto.ErrForbidden
 	}
 	peerId, err := peer.CtxPeerId(ctx)

@@ -7,6 +7,8 @@ import (
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/nodeconf"
+
+	"github.com/anyproto/any-sync-coordinator/syncgrants"
 )
 
 // AccountGrantsSet authorizes the calling provider peer and applies a batch of grant updates.
@@ -40,4 +42,18 @@ func (c *coordinator) GetSyncReceipt(ctx context.Context) (resp *coordinatorprot
 		return nil, err
 	}
 	return c.syncGrants.IssueReceipt(ctx, c.account.SignKey, accountPubKey)
+}
+
+func (c *coordinator) checkAclAddRecordWrite(ctx context.Context, spaceId string) error {
+	if c.syncGrants.Mode() == syncgrants.ModeOpen {
+		return nil
+	}
+	if peerId, err := peer.CtxPeerId(ctx); err == nil && len(c.nodeConf.NodeTypes(peerId)) > 0 {
+		return nil
+	}
+	var identity string
+	if pubKey, err := peer.CtxPubKey(ctx); err == nil {
+		identity = pubKey.Account()
+	}
+	return c.syncGrants.CheckWrite(ctx, identity, spaceId, syncgrants.OpAclAddRecord)
 }

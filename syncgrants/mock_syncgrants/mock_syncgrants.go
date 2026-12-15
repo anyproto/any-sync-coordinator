@@ -58,6 +58,20 @@ func (mr *MockSyncGrantsMockRecorder) AuthorizePeer(peerId, isPaymentPeer, entri
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AuthorizePeer", reflect.TypeOf((*MockSyncGrants)(nil).AuthorizePeer), peerId, isPaymentPeer, entries)
 }
 
+// CheckWrite mocks base method.
+func (m *MockSyncGrants) CheckWrite(ctx context.Context, identity, spaceId, op string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CheckWrite", ctx, identity, spaceId, op)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// CheckWrite indicates an expected call of CheckWrite.
+func (mr *MockSyncGrantsMockRecorder) CheckWrite(ctx, identity, spaceId, op any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CheckWrite", reflect.TypeOf((*MockSyncGrants)(nil).CheckWrite), ctx, identity, spaceId, op)
+}
+
 // Close mocks base method.
 func (m *MockSyncGrants) Close(ctx context.Context) error {
 	m.ctrl.T.Helper()

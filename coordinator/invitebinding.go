@@ -17,6 +17,7 @@ import (
 	"storj.io/drpc"
 
 	"github.com/anyproto/any-sync-coordinator/invitestore"
+	"github.com/anyproto/any-sync-coordinator/syncgrants"
 )
 
 const maxInviteSize = 128 * 1024
@@ -26,6 +27,17 @@ const maxInviteSize = 128 * 1024
 // The binding carries only public material: the coordinator never learns the invite file
 // key, which would otherwise let it decrypt the invite and join the space itself.
 func (c *coordinator) AclUploadInvite(ctx context.Context, req *coordinatorproto.AclUploadInviteRequest) (err error) {
+	if req == nil {
+		return coordinatorproto.ErrUnexpected
+	}
+	var identity string
+	pubKey, pubKeyErr := peer.CtxPubKey(ctx)
+	if pubKeyErr == nil {
+		identity = pubKey.Account()
+	}
+	if err = c.syncGrants.CheckWrite(ctx, identity, req.SpaceId, syncgrants.OpAclUploadInvite); err != nil {
+		return err
+	}
 	if len(req.Data) > maxInviteSize {
 		return fmt.Errorf("too big invite size")
 	}
@@ -40,8 +52,7 @@ func (c *coordinator) AclUploadInvite(ctx context.Context, req *coordinatorproto
 		return c.pushInviteFile(ctx, req.Cid, req.Data)
 	}
 
-	pubKey, err := peer.CtxPubKey(ctx)
-	if err != nil {
+	if pubKeyErr != nil {
 		return coordinatorproto.ErrForbidden
 	}
 	perms, err := c.acl.Permissions(ctx, pubKey, req.SpaceId)

@@ -13,6 +13,11 @@ import (
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/auth/authproto"
+	"github.com/anyproto/any-sync/commonfile/fileproto"
+	"github.com/anyproto/any-sync/commonspace/object/acl/aclrecordproto"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
+	"github.com/anyproto/any-sync/commonspace/spacepayloads"
+	"github.com/anyproto/any-sync/consensus/consensusproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/net/peer"
@@ -24,10 +29,13 @@ import (
 	"github.com/anyproto/any-sync/nodeconf/mock_nodeconf"
 	"github.com/anyproto/any-sync/testutil/accounttest"
 	"github.com/anyproto/any-sync/testutil/anymock"
+	"github.com/anyproto/any-sync/util/crypto"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/anyproto/any-sync-coordinator/accountlimit"
 	"github.com/anyproto/any-sync-coordinator/accountlimit/mock_accountlimit"
@@ -81,18 +89,29 @@ func (m *recordingMetric) snapshot() []recordedRequestLog {
 
 type grantsFixture struct {
 	*coordinator
-	a           *app.App
-	ctrl        *gomock.Controller
-	db          db.Database
-	metric      *recordingMetric
-	syncGrants  syncgrants.SyncGrants
-	nodeConf    *mock_nodeconf.MockService
-	spaceStatus *mock_spacestatus.MockSpaceStatus
-	coordLog    *mock_coordinatorlog.MockCoordinatorLog
-	aclEventLog *mock_acleventlog.MockAclEventLog
-	acl         *mock_acl.MockAclService
-	pool        *mock_pool.MockService
-	inviteStore *mock_invitestore.MockInviteStore
+	a            *app.App
+	ctrl         *gomock.Controller
+	db           db.Database
+	metric       *recordingMetric
+	syncGrants   syncgrants.SyncGrants
+	nodeConf     *mock_nodeconf.MockService
+	spaceStatus  *mock_spacestatus.MockSpaceStatus
+	coordLog     *mock_coordinatorlog.MockCoordinatorLog
+	aclEventLog  *mock_acleventlog.MockAclEventLog
+	acl          *mock_acl.MockAclService
+	accountLimit *mock_accountlimit.MockAccountLimit
+	pool         *mock_pool.MockService
+	inviteStore  *mock_invitestore.MockInviteStore
+}
+
+func (fx *grantsFixture) dialFileServer(t *testing.T, fs *testFileServer) {
+	t.Helper()
+	ts := rpctest.NewTestServer()
+	require.NoError(t, fileproto.DRPCRegisterFile(ts.Mux, fs))
+	filePeer, err := ts.Dial("file.peer")
+	require.NoError(t, err)
+	fx.nodeConf.EXPECT().FilePeers().Return([]string{"file.peer"}).AnyTimes()
+	fx.pool.EXPECT().GetOneOf(gomock.Any(), []string{"file.peer"}).Return(filePeer, nil).AnyTimes()
 }
 
 func newGrantsFixture(t *testing.T, grantsCfg syncgrants.Config) *grantsFixture {
@@ -132,6 +151,7 @@ func newGrantsFixture(t *testing.T, grantsCfg syncgrants.Config) *grantsFixture 
 	subscribeSvc := mock_subscribe.NewMockSubscribeService(ctrl)
 	accountLimit := mock_accountlimit.NewMockAccountLimit(ctrl)
 	fileUsage := mock_fileusage.NewMockFileUsage(ctrl)
+	fx.accountLimit = accountLimit
 
 	anymock.ExpectComp(fx.nodeConf.EXPECT(), nodeconf.CName)
 	anymock.ExpectComp(fx.spaceStatus.EXPECT(), spacestatus.CName)
@@ -339,5 +359,340 @@ func TestRpcHandler_GetSyncReceipt(t *testing.T) {
 		require.NoError(t, err)
 		_, err = fx.drpcHandler.GetSyncReceipt(callerCtx, &coordinatorproto.GetSyncReceiptRequest{})
 		require.ErrorIs(t, err, limiterproto.ErrLimitExceeded)
+	})
+}
+
+func readPromCounter(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) float64 {
+	t.Helper()
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	for _, fam := range families {
+		if fam.GetName() != name {
+			continue
+		}
+		for _, m := range fam.GetMetric() {
+			if len(m.GetLabel()) != len(labels) {
+				continue
+			}
+			matched := true
+			for _, lp := range m.GetLabel() {
+				if v, ok := labels[lp.GetName()]; !ok || v != lp.GetValue() {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+func TestCoordinatorWriteGates(t *testing.T) {
+	const spaceId = "space.gated"
+	exp := uint64(time.Now().Add(2 * time.Hour).Unix())
+
+	t.Run("enforced=false increments would_deny and lets all 3 gated writes succeed", func(t *testing.T) {
+		fx := newGrantsFixture(t, syncgrants.Config{
+			Mode:     syncgrants.ModeGrants,
+			Enforced: false,
+		})
+		owner := newAccount(t)
+		ownerPub := owner.SignKey.GetPublic()
+		ownerCtx := accountCtx(t, ownerPub)
+
+		// 1. SpaceMakeShareable
+		fx.spaceStatus.EXPECT().Status(gomock.Any(), spaceId).Return(spacestatus.StatusEntry{
+			SpaceId:  spaceId,
+			Identity: ownerPub.Account(),
+			Type:     spacestatus.SpaceTypeRegular,
+		}, nil)
+		fx.accountLimit.EXPECT().GetLimitsBySpace(gomock.Any(), spaceId).Return(accountlimit.SpaceLimits{
+			SharedSpacesLimit: 5,
+		}, nil)
+		fx.spaceStatus.EXPECT().MakeShareable(gomock.Any(), spaceId, spacestatus.SpaceTypeRegular, uint32(5)).Return(nil)
+		fx.aclEventLog.EXPECT().AddLog(gomock.Any(), gomock.Any()).Return(nil).Times(2)
+
+		_, err := fx.drpcHandler.SpaceMakeShareable(ownerCtx, &coordinatorproto.SpaceMakeShareableRequest{SpaceId: spaceId})
+		require.NoError(t, err)
+		assert.Equal(t, 1.0, readPromCounter(t, fx.metric.Registry(), "coordinator_sync_grants_would_deny_total", map[string]string{"op": syncgrants.OpSpaceMakeShareable}))
+
+		// 2. AclAddRecord (non-nodeconf caller)
+		fx.nodeConf.EXPECT().NodeTypes("peer.id").Return(nil)
+		rawRec := &consensusproto.RawRecord{Payload: []byte("acl")}
+		recPayload, err := rawRec.MarshalVT()
+		require.NoError(t, err)
+		fx.spaceStatus.EXPECT().Status(gomock.Any(), spaceId).Return(spacestatus.StatusEntry{
+			SpaceId:     spaceId,
+			Identity:    ownerPub.Account(),
+			IsShareable: true,
+		}, nil)
+		fx.accountLimit.EXPECT().GetLimitsBySpace(gomock.Any(), spaceId).Return(accountlimit.SpaceLimits{
+			SpaceMembersRead:  10,
+			SpaceMembersWrite: 10,
+		}, nil)
+		fx.acl.EXPECT().AddRecord(gomock.Any(), spaceId, gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(&consensusproto.RawRecordWithId{Id: "rec.1", Payload: recPayload}, nil)
+		fx.acl.EXPECT().OwnerPubKey(gomock.Any(), spaceId).Return(ownerPub, nil)
+
+		_, err = fx.drpcHandler.AclAddRecord(ownerCtx, &coordinatorproto.AclAddRecordRequest{
+			SpaceId: spaceId,
+			Payload: recPayload,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1.0, readPromCounter(t, fx.metric.Registry(), "coordinator_sync_grants_would_deny_total", map[string]string{"op": syncgrants.OpAclAddRecord}))
+
+		// 3. AclUploadInvite
+		data := []byte("invite-bytes")
+		invCid := blockOf(t, data)
+		fs := &testFileServer{blocks: map[string][]byte{}}
+		fx.dialFileServer(t, fs)
+
+		_, err = fx.drpcHandler.AclUploadInvite(ownerCtx, &coordinatorproto.AclUploadInviteRequest{
+			Cid:  invCid.Bytes(),
+			Data: data,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1.0, readPromCounter(t, fx.metric.Registry(), "coordinator_sync_grants_would_deny_total", map[string]string{"op": syncgrants.OpAclUploadInvite}))
+	})
+
+	t.Run("enforced=true gates SpaceMakeShareable AclAddRecord AclUploadInvite and leaves SpaceSign ungated", func(t *testing.T) {
+		fx := newGrantsFixture(t, syncgrants.Config{
+			Mode:     syncgrants.ModeGrants,
+			Enforced: true,
+		})
+		owner := newAccount(t)
+		ownerPub := owner.SignKey.GetPublic()
+		ownerCtx := accountCtx(t, ownerPub)
+
+		// --- SpaceSign is completely UNGATED even when enforced=true with zero grants ---
+		masterKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		metaKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		readKey, err := crypto.NewRandomAES()
+		require.NoError(t, err)
+		createPayload, err := spacepayloads.StoragePayloadForSpaceCreate(spacepayloads.SpaceCreatePayload{
+			SigningKey:     owner.SignKey,
+			SpaceType:      "anytype.space",
+			ReplicationKey: 1,
+			MasterKey:      masterKey,
+			ReadKey:        readKey,
+			MetadataKey:    metaKey,
+			Metadata:       []byte("meta"),
+		})
+		require.NoError(t, err)
+		fx.spaceStatus.EXPECT().NewStatus(gomock.Any(), createPayload.SpaceHeaderWithId.Id, gomock.Any(), gomock.Any(), gomock.Any(), false).Return(nil)
+		fx.coordLog.EXPECT().SpaceReceipt(gomock.Any(), gomock.Any()).Return(nil)
+		fx.aclEventLog.EXPECT().AddLog(gomock.Any(), gomock.Any()).Return(nil)
+
+		signResp, err := fx.drpcHandler.SpaceSign(ownerCtx, &coordinatorproto.SpaceSignRequest{
+			SpaceId: createPayload.SpaceHeaderWithId.Id,
+			Header:  createPayload.SpaceHeaderWithId.RawHeader,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, signResp.GetReceipt())
+
+		// --- 1. SpaceMakeShareable: denied without grant, allowed with covering grant ---
+		_, err = fx.drpcHandler.SpaceMakeShareable(ownerCtx, &coordinatorproto.SpaceMakeShareableRequest{SpaceId: spaceId})
+		require.ErrorIs(t, err, auth.ErrGrantRequired)
+		assert.Equal(t, 1.0, readPromCounter(t, fx.metric.Registry(), "coordinator_sync_grants_denied_total", map[string]string{"op": syncgrants.OpSpaceMakeShareable}))
+
+		// --- 2. AclAddRecord: denied for non-nodeconf caller (with or without pubKey), exempt for nodeconf tree peer ---
+		rawRec := &consensusproto.RawRecord{Payload: []byte("acl")}
+		recPayload, err := rawRec.MarshalVT()
+		require.NoError(t, err)
+
+		fx.nodeConf.EXPECT().NodeTypes("peer.id").Return(nil).AnyTimes()
+		_, err = fx.drpcHandler.AclAddRecord(ownerCtx, &coordinatorproto.AclAddRecordRequest{
+			SpaceId: spaceId,
+			Payload: recPayload,
+		})
+		require.ErrorIs(t, err, auth.ErrGrantRequired)
+
+		// Missing identity on non-nodeconf peer is also denied (NOT exempt).
+		noIdentityPeerCtx := peer.CtxWithPeerId(context.Background(), "peer.id")
+		_, err = fx.drpcHandler.AclAddRecord(noIdentityPeerCtx, &coordinatorproto.AclAddRecordRequest{
+			SpaceId: spaceId,
+			Payload: recPayload,
+		})
+		require.ErrorIs(t, err, auth.ErrGrantRequired)
+		assert.Equal(t, 2.0, readPromCounter(t, fx.metric.Registry(), "coordinator_sync_grants_denied_total", map[string]string{"op": syncgrants.OpAclAddRecord}))
+
+		// nodeconf tree peer is exempt even without account pubKey or account grants!
+		const treePeerId = "tree.node.1"
+		treeCtx := peer.CtxWithPeerId(context.Background(), treePeerId)
+		fx.nodeConf.EXPECT().NodeTypes(treePeerId).Return([]nodeconf.NodeType{nodeconf.NodeTypeTree})
+		fx.spaceStatus.EXPECT().Status(gomock.Any(), spaceId).Return(spacestatus.StatusEntry{
+			SpaceId:     spaceId,
+			Identity:    ownerPub.Account(),
+			IsShareable: true,
+		}, nil)
+		fx.accountLimit.EXPECT().GetLimitsBySpace(gomock.Any(), spaceId).Return(accountlimit.SpaceLimits{
+			SpaceMembersRead:  10,
+			SpaceMembersWrite: 10,
+		}, nil)
+		fx.acl.EXPECT().AddRecord(gomock.Any(), spaceId, gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(&consensusproto.RawRecordWithId{Id: "rec.tree", Payload: recPayload}, nil)
+		fx.aclEventLog.EXPECT().AddLog(gomock.Any(), gomock.Any()).Return(nil)
+		fx.acl.EXPECT().OwnerPubKey(gomock.Any(), spaceId).Return(ownerPub, nil)
+
+		treeResp, err := fx.drpcHandler.AclAddRecord(treeCtx, &coordinatorproto.AclAddRecordRequest{
+			SpaceId: spaceId,
+			Payload: recPayload,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "rec.tree", treeResp.RecordId)
+		assert.Equal(t, 2.0, readPromCounter(t, fx.metric.Registry(), "coordinator_sync_grants_denied_total", map[string]string{"op": syncgrants.OpAclAddRecord}))
+
+		// --- 3. Grant space-scoped SyncWrite on spaceId ---
+		_, err = fx.syncGrants.Set(context.Background(), []*coordinatorproto.AccountGrantsEntry{{
+			Identity: ownerPub.Account(),
+			Source:   syncgrants.SourcePP,
+			Revision: 1,
+			Grants: []*authproto.Grant{{
+				Perms:      []authproto.Permission{authproto.Permission_SyncWrite},
+				ValidUntil: exp,
+				Scope: &authproto.Grant_Spaces{
+					Spaces: &authproto.SpaceList{SpaceIds: []string{spaceId}},
+				},
+			}},
+		}})
+		require.NoError(t, err)
+
+		// SpaceMakeShareable on spaceId now succeeds!
+		fx.spaceStatus.EXPECT().Status(gomock.Any(), spaceId).Return(spacestatus.StatusEntry{
+			SpaceId:  spaceId,
+			Identity: ownerPub.Account(),
+			Type:     spacestatus.SpaceTypeRegular,
+		}, nil)
+		fx.accountLimit.EXPECT().GetLimitsBySpace(gomock.Any(), spaceId).Return(accountlimit.SpaceLimits{
+			SharedSpacesLimit: 5,
+		}, nil)
+		fx.spaceStatus.EXPECT().MakeShareable(gomock.Any(), spaceId, spacestatus.SpaceTypeRegular, uint32(5)).Return(nil)
+		fx.aclEventLog.EXPECT().AddLog(gomock.Any(), gomock.Any()).Return(nil)
+
+		_, err = fx.drpcHandler.SpaceMakeShareable(ownerCtx, &coordinatorproto.SpaceMakeShareableRequest{SpaceId: spaceId})
+		require.NoError(t, err)
+
+		// Non-nodeconf AclAddRecord on spaceId now succeeds!
+		fx.spaceStatus.EXPECT().Status(gomock.Any(), spaceId).Return(spacestatus.StatusEntry{
+			SpaceId:     spaceId,
+			Identity:    ownerPub.Account(),
+			IsShareable: true,
+		}, nil)
+		fx.accountLimit.EXPECT().GetLimitsBySpace(gomock.Any(), spaceId).Return(accountlimit.SpaceLimits{
+			SpaceMembersRead:  10,
+			SpaceMembersWrite: 10,
+		}, nil)
+		fx.acl.EXPECT().AddRecord(gomock.Any(), spaceId, gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(&consensusproto.RawRecordWithId{Id: "rec.client", Payload: recPayload}, nil)
+		fx.aclEventLog.EXPECT().AddLog(gomock.Any(), gomock.Any()).Return(nil)
+		fx.acl.EXPECT().OwnerPubKey(gomock.Any(), spaceId).Return(ownerPub, nil)
+
+		clientResp, err := fx.drpcHandler.AclAddRecord(ownerCtx, &coordinatorproto.AclAddRecordRequest{
+			SpaceId: spaceId,
+			Payload: recPayload,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "rec.client", clientResp.RecordId)
+
+		// Bound AclUploadInvite on spaceId succeeds with space-scoped grant.
+		data := []byte("bound-invite")
+		invCid := blockOf(t, data)
+		_, invitePub, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		inviteKeyRaw, err := invitePub.Marshall()
+		require.NoError(t, err)
+		fs := &testFileServer{blocks: map[string][]byte{}}
+		fx.dialFileServer(t, fs)
+		fx.acl.EXPECT().Permissions(gomock.Any(), gomock.Any(), spaceId).
+			Return(list.AclPermissions(aclrecordproto.AclUserPermissions_Owner), nil)
+		fx.inviteStore.EXPECT().Bind(gomock.Any(), invitestore.Entry{
+			Cid:          invCid.String(),
+			SpaceId:      spaceId,
+			InvitePubKey: inviteKeyRaw,
+		}).Return(nil)
+
+		_, err = fx.drpcHandler.AclUploadInvite(ownerCtx, &coordinatorproto.AclUploadInviteRequest{
+			Cid:          invCid.Bytes(),
+			Data:         data,
+			SpaceId:      spaceId,
+			InvitePubKey: inviteKeyRaw,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, data, fs.blocks[invCid.String()])
+
+		// Legacy unbound AclUploadInvite (empty SpaceId) REJECTS space-scoped grant!
+		unboundData := []byte("legacy-unbound-invite")
+		unboundCid := blockOf(t, unboundData)
+		_, err = fx.drpcHandler.AclUploadInvite(ownerCtx, &coordinatorproto.AclUploadInviteRequest{
+			Cid:  unboundCid.Bytes(),
+			Data: unboundData,
+		})
+		require.ErrorIs(t, err, auth.ErrGrantRequired)
+
+		// Upgrade grant to AllSpaces SyncWrite -> legacy unbound AclUploadInvite now SUCCEEDS!
+		_, err = fx.syncGrants.Set(context.Background(), []*coordinatorproto.AccountGrantsEntry{{
+			Identity: ownerPub.Account(),
+			Source:   syncgrants.SourcePP,
+			Revision: 2,
+			Grants: []*authproto.Grant{{
+				Perms:      []authproto.Permission{authproto.Permission_SyncWrite},
+				ValidUntil: exp,
+				Scope:      &authproto.Grant_AllSpaces{AllSpaces: true},
+			}},
+		}})
+		require.NoError(t, err)
+
+		_, err = fx.drpcHandler.AclUploadInvite(ownerCtx, &coordinatorproto.AclUploadInviteRequest{
+			Cid:  unboundCid.Bytes(),
+			Data: unboundData,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, unboundData, fs.blocks[unboundCid.String()])
+
+		// RequestLog must log neutral "access denied" on grant denials while never logging ErrGrantRequired and preserving spaceId.
+		var deniedLogs int
+		for _, entry := range fx.metric.snapshot() {
+			var hasSpaceId bool
+			for _, f := range entry.fields {
+				if f.Key == "spaceId" {
+					hasSpaceId = true
+				}
+				if f.Type == zapcore.ErrorType {
+					loggedErr, _ := f.Interface.(error)
+					require.NotNil(t, loggedErr)
+					assert.False(t, auth.IsGrantDenied(loggedErr), "ErrGrantRequired leaked in %s RequestLog", entry.rpc)
+					assert.EqualError(t, loggedErr, "access denied")
+					deniedLogs++
+				}
+			}
+			if entry.rpc != "coordinator.accountGrantsSet" {
+				assert.True(t, hasSpaceId, "missing spaceId field in %s RequestLog", entry.rpc)
+			}
+		}
+		assert.Equal(t, 4, deniedLogs)
+
+		// Non-grant errors continue to be logged unchanged in RequestLog.
+		fx.spaceStatus.EXPECT().Status(gomock.Any(), spaceId).Return(spacestatus.StatusEntry{
+			SpaceId:  spaceId,
+			Identity: "different.owner",
+			Type:     spacestatus.SpaceTypeRegular,
+		}, nil)
+		_, err = fx.drpcHandler.SpaceMakeShareable(ownerCtx, &coordinatorproto.SpaceMakeShareableRequest{SpaceId: spaceId})
+		require.ErrorIs(t, err, coordinatorproto.ErrForbidden)
+		logs := fx.metric.snapshot()
+		require.NotEmpty(t, logs)
+		last := logs[len(logs)-1]
+		assert.Equal(t, "coordinator.spaceMakeShareable", last.rpc)
+		assert.True(t, slices.ContainsFunc(last.fields, func(f zap.Field) bool {
+			if f.Type != zapcore.ErrorType {
+				return false
+			}
+			loggedErr, _ := f.Interface.(error)
+			return loggedErr != nil && loggedErr.Error() == coordinatorproto.ErrForbidden.Error()
+		}))
 	})
 }

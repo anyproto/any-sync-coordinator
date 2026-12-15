@@ -58,6 +58,7 @@ type SyncGrants interface {
 	Get(ctx context.Context, identity string) (rows []StoredGrants, err error)
 	StoredRevision(ctx context.Context, identity, source string) (revision uint64, err error)
 	IssueReceipt(ctx context.Context, networkKey crypto.PrivKey, accountPubKey crypto.PubKey) (resp *coordinatorproto.GetSyncReceiptResponse, err error)
+	CheckWrite(ctx context.Context, identity, spaceId, op string) error
 }
 
 // New creates a new SyncGrants component.
@@ -76,28 +77,32 @@ type inboxConfigProvider interface {
 }
 
 type syncGrants struct {
-	enforcedGauge    prometheus.Gauge
-	metric           metric.Metric
-	receiptCache     ocache.OCache
-	limiterCache     ocache.OCache
-	db               db.Database
-	providerSources  map[string][]string
-	receiptFlags     map[string][]*atomic.Bool
-	modeGauge        *prometheus.GaugeVec
-	receiptsTotal    *prometheus.CounterVec
-	coll             *mongo.Collection
-	signSem          chan struct{}
-	now              func() time.Time
-	onLoadReceipt    func()
-	mode             string
-	collName         string
-	conf             Config
-	invMu            sync.Mutex
-	maxReceiptPeriod time.Duration
-	emptyRetryAfter  time.Duration
-	receiptCacheTTL  time.Duration
-	receiptRate      rate.Limit
-	receiptBurst     int
+	enforcedGauge        prometheus.Gauge
+	metric               metric.Metric
+	receiptCache         ocache.OCache
+	limiterCache         ocache.OCache
+	db                   db.Database
+	providerSources      map[string][]string
+	receiptFlags         map[string][]*atomic.Bool
+	modeGauge            *prometheus.GaugeVec
+	receiptsTotal        *prometheus.CounterVec
+	wouldDenyTotal       *prometheus.CounterVec
+	deniedTotal          *prometheus.CounterVec
+	checkErrorsTotal     *prometheus.CounterVec
+	coll                 *mongo.Collection
+	signSem              chan struct{}
+	now                  func() time.Time
+	onLoadReceipt        func()
+	mode                 string
+	collName             string
+	conf                 Config
+	invMu                sync.Mutex
+	maxReceiptPeriod     time.Duration
+	emptyRetryAfter      time.Duration
+	receiptCacheTTL      time.Duration
+	observeLookupTimeout time.Duration
+	receiptRate          rate.Limit
+	receiptBurst         int
 }
 
 func (s *syncGrants) Name() string {
@@ -129,6 +134,7 @@ func (s *syncGrants) Init(a *app.App) error {
 	s.maxReceiptPeriod = s.conf.EffectiveMaxReceiptPeriod()
 	s.emptyRetryAfter = s.conf.EffectiveEmptyRetryAfter()
 	s.receiptCacheTTL = s.conf.EffectiveReceiptCacheTTL()
+	s.observeLookupTimeout = defaultObserveLookupTimeout
 	s.receiptRate = rate.Limit(s.conf.EffectiveReceiptRate())
 	s.receiptBurst = s.conf.EffectiveReceiptBurst()
 	s.signSem = make(chan struct{}, s.conf.EffectiveMaxSignConcurrency())
@@ -183,6 +189,24 @@ func (s *syncGrants) Init(a *app.App) error {
 		Name:      "receipts_total",
 		Help:      "Sync receipt requests processed by status.",
 	}, []string{"status"})
+	s.wouldDenyTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "coordinator",
+		Subsystem: "sync_grants",
+		Name:      "would_deny_total",
+		Help:      "Coordinator write operations without a covering SyncWrite grant allowed in non-enforced mode.",
+	}, []string{"op"})
+	s.deniedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "coordinator",
+		Subsystem: "sync_grants",
+		Name:      "denied_total",
+		Help:      "Coordinator write operations rejected for lacking a covering SyncWrite grant.",
+	}, []string{"op"})
+	s.checkErrorsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "coordinator",
+		Subsystem: "sync_grants",
+		Name:      "check_errors_total",
+		Help:      "Coordinator write grant lookup errors by operation.",
+	}, []string{"op"})
 	s.modeGauge.WithLabelValues(ModeOpen).Set(boolGauge(s.mode == ModeOpen))
 	s.modeGauge.WithLabelValues(ModeGrants).Set(boolGauge(s.mode == ModeGrants))
 	s.enforcedGauge.Set(boolGauge(s.conf.Enforced))
@@ -211,7 +235,14 @@ func (s *syncGrants) Run(ctx context.Context) error {
 	}
 	if s.metric != nil {
 		if registry := s.metric.Registry(); registry != nil {
-			registry.MustRegister(s.modeGauge, s.enforcedGauge, s.receiptsTotal)
+			registry.MustRegister(
+				s.modeGauge,
+				s.enforcedGauge,
+				s.receiptsTotal,
+				s.wouldDenyTotal,
+				s.deniedTotal,
+				s.checkErrorsTotal,
+			)
 		}
 	}
 	return nil
