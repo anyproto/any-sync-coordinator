@@ -18,7 +18,7 @@ func TestCheckWrite(t *testing.T) {
 	baseUnix := uint64(1800000000)
 
 	t.Run("open mode always allows", func(t *testing.T) {
-		fx := newStoreFixture(t, Config{Mode: ModeOpen, Enforced: true})
+		fx := newStoreFixture(t, Config{Mode: ModeOpen, Enforced: false})
 		require.NoError(t, fx.CheckWrite(ctx, "", "", OpSpaceMakeShareable))
 		require.NoError(t, fx.CheckWrite(ctx, newAccountIdentity(t), "space.1", OpAclAddRecord))
 	})

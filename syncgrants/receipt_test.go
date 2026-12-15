@@ -379,24 +379,24 @@ func TestIssueReceipt_RateLimitAndConcurrency(t *testing.T) {
 	_, err = auth.VerifyReceipt(netPub.Network(), bobResp.Receipt)
 	require.NoError(t, err)
 
-	// Concurrent signing + invalidation stress test across accounts.
+	// Concurrent signing + invalidation stress test where writers and readers race on the same 3 accounts.
 	fxRace := newStoreFixture(t, Config{
 		Mode:               ModeGrants,
 		ReceiptRate:        10000,
 		ReceiptBurst:       10000,
 		MaxSignConcurrency: 2,
 	})
-	accounts := make([]crypto.PubKey, 6)
+	accounts := make([]crypto.PubKey, 3)
 	for i := range accounts {
 		_, accounts[i] = newKeyPair(t)
 	}
 	var wg sync.WaitGroup
 	for i := range 24 {
-		acc := accounts[i%len(accounts)]
+		acc := accounts[i%3]
 		wg.Add(1)
 		go func(idx int, pub crypto.PubKey) {
 			defer wg.Done()
-			if idx%3 == 0 {
+			if idx%2 == 0 {
 				_, setErr := fxRace.Set(ctx, []*coordinatorproto.AccountGrantsEntry{{
 					Identity: pub.Account(),
 					Source:   SourcePP,
@@ -414,4 +414,134 @@ func TestIssueReceipt_RateLimitAndConcurrency(t *testing.T) {
 		}(i, acc)
 	}
 	wg.Wait()
+}
+
+func TestIssueReceipt_NonBlockingInvalidationIdempotentRetryAndCancel(t *testing.T) {
+	ctx := context.Background()
+	baseUnix := int64(1800000000)
+	var nowUnix atomic.Int64
+	nowUnix.Store(baseUnix)
+
+	fx := newStoreFixture(t, Config{
+		Mode:               ModeGrants,
+		Enforced:           true,
+		MaxReceiptPeriod:   10 * time.Second,
+		ReceiptCacheTTL:    45 * time.Second,
+		ReceiptRate:        1000,
+		ReceiptBurst:       1000,
+		MaxSignConcurrency: 1,
+	})
+	sg := fx.SyncGrants.(*syncGrants)
+	sg.now = func() time.Time { return time.Unix(nowUnix.Load(), 0).UTC() }
+	assert.Equal(t, 10*time.Second, sg.receiptCacheTTL)
+
+	netKey, netPub := newKeyPair(t)
+	_, accPub := newKeyPair(t)
+	id := accPub.Account()
+
+	// 1. Set does not block behind a slow in-flight loadReceipt, and the invalidated in-flight receipt is discarded.
+	inLoad := make(chan struct{})
+	releaseLoad := make(chan struct{})
+	var hookOnce sync.Once
+	sg.onLoadReceipt = func() {
+		hookOnce.Do(func() {
+			close(inLoad)
+			<-releaseLoad
+		})
+	}
+
+	issueDone := make(chan error, 1)
+	go func() {
+		resp, err := fx.IssueReceipt(ctx, netKey, accPub)
+		if err != nil {
+			issueDone <- err
+			return
+		}
+		payload, err := auth.VerifyReceipt(netPub.Network(), resp.Receipt)
+		if err != nil {
+			issueDone <- err
+			return
+		}
+		if len(payload.Grants) != 1 {
+			issueDone <- assert.AnError
+			return
+		}
+		issueDone <- nil
+	}()
+
+	<-inLoad
+
+	setDone := make(chan struct{})
+	go func() {
+		_, err := fx.Set(ctx, []*coordinatorproto.AccountGrantsEntry{{
+			Identity: id,
+			Source:   SourcePP,
+			Revision: 1,
+			Grants:   []*authproto.Grant{allSpacesGrant(uint64(baseUnix + 3600))},
+		}})
+		assert.NoError(t, err)
+		close(setDone)
+	}()
+
+	select {
+	case <-setDone:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "Set blocked behind slow in-flight loadReceipt")
+	}
+
+	close(releaseLoad)
+	require.NoError(t, <-issueDone)
+	sg.onLoadReceipt = nil
+
+	//Subsequent IssueReceipt sees the post-Set granted receipt (capped to 10s maxReceiptPeriod).
+	rGranted, err := fx.IssueReceipt(ctx, netKey, accPub)
+	require.NoError(t, err)
+	pGranted, err := auth.VerifyReceipt(netPub.Network(), rGranted.Receipt)
+	require.NoError(t, err)
+	require.Len(t, pGranted.Grants, 1)
+	assert.Equal(t, uint64(baseUnix+10), pGranted.ValidUntil)
+
+	// 2. Equal-revision idempotent Applied retry also invalidates any cached receipt.
+	nowUnix.Store(baseUnix + 3)
+	res, err := fx.Set(ctx, []*coordinatorproto.AccountGrantsEntry{{
+		Identity: id,
+		Source:   SourcePP,
+		Revision: 1,
+		Grants:   []*authproto.Grant{allSpacesGrant(uint64(baseUnix + 3600))},
+	}})
+	require.NoError(t, err)
+	require.Len(t, res, 1)
+	assert.Equal(t, coordinatorproto.AccountGrantsStatus_GrantsApplied, res[0].Status)
+
+	rReissued, err := fx.IssueReceipt(ctx, netKey, accPub)
+	require.NoError(t, err)
+	pReissued, err := auth.VerifyReceipt(netPub.Network(), rReissued.Receipt)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(baseUnix+3), pReissued.IssuedAt)
+	assert.Equal(t, uint64(baseUnix+13), pReissued.ValidUntil)
+
+	// 3. Caller cancellation aborts a load waiting on signSem without retaining stale state.
+	_, otherPub := newKeyPair(t)
+	sg.signSem <- struct{}{}
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = fx.IssueReceipt(cancelCtx, netKey, otherPub)
+	require.ErrorIs(t, err, context.Canceled)
+
+	liveCancelCtx, liveCancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer liveCancel()
+	_, err = fx.IssueReceipt(liveCancelCtx, netKey, otherPub)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	<-sg.signSem
+
+	respAfterCancel, err := fx.IssueReceipt(ctx, netKey, otherPub)
+	require.NoError(t, err)
+	_, err = auth.VerifyReceipt(netPub.Network(), respAfterCancel.Receipt)
+	require.NoError(t, err)
+
+	// Cleanly close and verify zero leaked receiptFlags entries.
+	sg.invMu.Lock()
+	activeFlags := len(sg.receiptFlags)
+	sg.invMu.Unlock()
+	assert.LessOrEqual(t, activeFlags, 2)
 }

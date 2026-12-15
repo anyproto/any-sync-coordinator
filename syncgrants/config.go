@@ -1,13 +1,18 @@
 package syncgrants
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
+	"math"
 	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/anyproto/any-sync/auth/authproto"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -29,6 +34,7 @@ const (
 	PermFileWrite = "fileWrite"
 
 	defaultCollName         = "accountGrants"
+	defaultCohortCollName   = "accountGrantsCohort"
 	defaultMaxReceiptPeriod = 24 * time.Hour
 	defaultEmptyRetryAfter  = 6 * time.Hour
 	minEmptyRetryAfter      = 5 * time.Minute
@@ -38,12 +44,31 @@ const (
 	defaultReceiptRate      = 1.0
 	defaultReceiptBurst     = 10
 	defaultLimiterTTL       = 2 * time.Minute
+	maxLimiterTTL           = 24 * time.Hour
 )
+
+var reservedCollNames = []string{
+	"accountLimit",
+	"aclEventLog",
+	"childSpacesLock",
+	"deletionLog",
+	"fileUsage",
+	"identities",
+	"identityRepo",
+	"inboxMessages",
+	"invites",
+	"log",
+	"nodeConf",
+	"nodeconf",
+	"settings",
+	"spaces",
+}
 
 // Config configures the coordinator sync grants store and enforcement behavior.
 type Config struct {
 	DefaultGrant       *DefaultGrantConfig `yaml:"defaultGrant"`
 	CollName           string              `yaml:"collName"`
+	CohortCollName     string              `yaml:"cohortCollName"`
 	Mode               string              `yaml:"mode"`
 	Providers          []ProviderConfig    `yaml:"providers"`
 	MaxReceiptPeriod   time.Duration       `yaml:"maxReceiptPeriod"`
@@ -55,12 +80,31 @@ type Config struct {
 	Enforced           bool                `yaml:"enforced"`
 }
 
+// UnmarshalYAML decodes Config strictly so unknown YAML fields fail closed.
+func (c *Config) UnmarshalYAML(value *yaml.Node) error {
+	type rawConfig Config
+	var raw rawConfig
+	if err := decodeKnownFields(value, &raw); err != nil {
+		return err
+	}
+	*c = Config(raw)
+	return nil
+}
+
 // EffectiveCollName returns the MongoDB collection name for stored account grants.
 func (c Config) EffectiveCollName() string {
 	if c.CollName == "" {
 		return defaultCollName
 	}
 	return c.CollName
+}
+
+// EffectiveCohortCollName returns the MongoDB collection name for the frozen transition cohort.
+func (c Config) EffectiveCohortCollName() string {
+	if c.CohortCollName == "" {
+		return defaultCohortCollName
+	}
+	return c.CohortCollName
 }
 
 // EffectiveMode returns ModeOpen when Mode is empty or "open", and ModeGrants when "grants".
@@ -93,15 +137,29 @@ func (c Config) EffectiveEmptyRetryAfter() time.Duration {
 	return c.EmptyRetryAfter
 }
 
-// EffectiveReceiptCacheTTL returns the per-account receipt cache TTL capped at 1m, defaulting to 30s.
+// EffectiveReceiptCacheTTL returns the per-account receipt cache TTL capped at min(1m, maxReceiptPeriod), defaulting to 30s.
 func (c Config) EffectiveReceiptCacheTTL() time.Duration {
-	if c.ReceiptCacheTTL == 0 {
-		return defaultReceiptCacheTTL
+	ttl := c.ReceiptCacheTTL
+	if ttl == 0 {
+		ttl = defaultReceiptCacheTTL
 	}
-	if c.ReceiptCacheTTL > maxReceiptCacheTTL {
-		return maxReceiptCacheTTL
+	return min(ttl, maxReceiptCacheTTL, c.EffectiveMaxReceiptPeriod())
+}
+
+// EffectiveLimiterTTL returns the per-account rate limiter cache TTL, at least max(2m, refillDuration) and capped at 24h.
+func (c Config) EffectiveLimiterTTL() time.Duration {
+	r := c.EffectiveReceiptRate()
+	b := c.EffectiveReceiptBurst()
+	ttl := defaultLimiterTTL
+	if r > 0 && b > 0 {
+		refillSec := float64(b) / r
+		if refillSec >= float64(maxLimiterTTL/time.Second) {
+			return maxLimiterTTL
+		}
+		refillDur := time.Duration(math.Ceil(refillSec * float64(time.Second)))
+		ttl = max(ttl, refillDur)
 	}
-	return c.ReceiptCacheTTL
+	return ttl
 }
 
 // EffectiveReceiptRate returns the per-account receipt request rate in tokens per second, defaulting to 1.0.
@@ -134,6 +192,26 @@ func (c Config) Validate() error {
 	case "", ModeOpen, ModeGrants:
 	default:
 		return fmt.Errorf("invalid syncGrants.mode %q: expected %q or %q", c.Mode, ModeOpen, ModeGrants)
+	}
+	if c.Enforced && c.EffectiveMode() != ModeGrants {
+		return fmt.Errorf("invalid syncGrants.enforced: cannot enable enforcement in %q mode", c.EffectiveMode())
+	}
+	if c.CollName != "" && strings.TrimSpace(c.CollName) == "" {
+		return fmt.Errorf("invalid syncGrants.collName %q: collection name must be non-empty", c.CollName)
+	}
+	if c.CohortCollName != "" && strings.TrimSpace(c.CohortCollName) == "" {
+		return fmt.Errorf("invalid syncGrants.cohortCollName %q: collection name must be non-empty", c.CohortCollName)
+	}
+	collName := c.EffectiveCollName()
+	if err := validateCollName("syncGrants.collName", collName); err != nil {
+		return err
+	}
+	cohortCollName := c.EffectiveCohortCollName()
+	if err := validateCollName("syncGrants.cohortCollName", cohortCollName); err != nil {
+		return err
+	}
+	if collName == cohortCollName {
+		return fmt.Errorf("invalid syncGrants.cohortCollName %q: must differ from syncGrants.collName", cohortCollName)
 	}
 	if c.MaxReceiptPeriod < 0 {
 		return fmt.Errorf("invalid syncGrants.maxReceiptPeriod %v: must be >= 0", c.MaxReceiptPeriod)
@@ -176,6 +254,17 @@ type DefaultGrantConfig struct {
 	ValidUntil  uint64        `yaml:"validUntil"`
 	ValidPeriod time.Duration `yaml:"validPeriod"`
 	AllSpaces   bool          `yaml:"allSpaces"`
+}
+
+// UnmarshalYAML decodes DefaultGrantConfig strictly so unknown YAML fields fail closed.
+func (d *DefaultGrantConfig) UnmarshalYAML(value *yaml.Node) error {
+	type rawDefaultGrantConfig DefaultGrantConfig
+	var raw rawDefaultGrantConfig
+	if err := decodeKnownFields(value, &raw); err != nil {
+		return err
+	}
+	*d = DefaultGrantConfig(raw)
+	return nil
 }
 
 // Validate checks permission names, scope, and lifetime parameters of the fallback grant.
@@ -246,6 +335,17 @@ type ProviderConfig struct {
 	Sources []string `yaml:"sources"`
 }
 
+// UnmarshalYAML decodes ProviderConfig strictly so unknown YAML fields fail closed.
+func (p *ProviderConfig) UnmarshalYAML(value *yaml.Node) error {
+	type rawProviderConfig ProviderConfig
+	var raw rawProviderConfig
+	if err := decodeKnownFields(value, &raw); err != nil {
+		return err
+	}
+	*p = ProviderConfig(raw)
+	return nil
+}
+
 // Validate checks that provider peer IDs and sources are non-empty and exclude reserved sources.
 func (p ProviderConfig) Validate() error {
 	if len(p.PeerIds) == 0 || slices.Contains(p.PeerIds, "") {
@@ -287,4 +387,38 @@ func ParsePermNames(names []string) ([]authproto.Permission, error) {
 	}
 	slices.Sort(perms)
 	return slices.Compact(perms), nil
+}
+
+func validateCollName(field, name string) error {
+	if strings.TrimSpace(name) == "" || strings.TrimSpace(name) != name {
+		return fmt.Errorf("invalid %s %q: collection name must be non-empty without surrounding whitespace", field, name)
+	}
+	if strings.ContainsAny(name, "$\x00") {
+		return fmt.Errorf("invalid %s %q: collection name contains invalid characters", field, name)
+	}
+	if strings.HasPrefix(strings.ToLower(name), "system.") {
+		return fmt.Errorf("invalid %s %q: collection name cannot start with \"system.\"", field, name)
+	}
+	if slices.Contains(reservedCollNames, name) {
+		return fmt.Errorf("invalid %s %q: collides with coordinator collection", field, name)
+	}
+	return nil
+}
+
+func decodeKnownFields[T any](node *yaml.Node, dst *T) error {
+	if node == nil || (node.Kind == yaml.ScalarNode && node.ShortTag() == "!!null") {
+		var zero T
+		*dst = zero
+		return nil
+	}
+	raw, err := yaml.Marshal(node)
+	if err != nil {
+		return err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err = dec.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
 }

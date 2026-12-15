@@ -13,17 +13,26 @@ import (
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-func newTestConfigFile(t *testing.T) string {
+func newTestConfigFile(t *testing.T, seedSpace bool) (cfgPath, dbName string) {
 	t.Helper()
 	ctx := context.Background()
-	dbName := fmt.Sprintf("coordinator_unittest_grantscli_%d", time.Now().UnixNano())
-	cfgPath := filepath.Join(t.TempDir(), "coordinator.yml")
+	dbName = fmt.Sprintf("coordinator_unittest_grantscli_%d", time.Now().UnixNano())
+	cfgPath = filepath.Join(t.TempDir(), "coordinator.yml")
 	content := fmt.Sprintf("mongo:\n  connect: mongodb://localhost:27017\n  database: %s\nsyncGrants:\n  mode: grants\n", dbName)
 	require.NoError(t, os.WriteFile(cfgPath, []byte(content), 0o600))
+
+	if seedSpace {
+		client, err := mongo.Connect(ctx, options.Client().ApplyURI("mongodb://localhost:27017"))
+		require.NoError(t, err)
+		_, err = client.Database(dbName).Collection(spacesCollName).InsertOne(ctx, bson.D{{Key: "_id", Value: "space.seed"}})
+		require.NoError(t, err)
+		require.NoError(t, client.Disconnect(ctx))
+	}
 
 	t.Cleanup(func() {
 		client, err := mongo.Connect(ctx, options.Client().ApplyURI("mongodb://localhost:27017"))
@@ -32,7 +41,7 @@ func newTestConfigFile(t *testing.T) string {
 			_ = client.Disconnect(ctx)
 		}
 	})
-	return cfgPath
+	return cfgPath, dbName
 }
 
 func randomAccount(t *testing.T) string {
@@ -44,7 +53,7 @@ func randomAccount(t *testing.T) string {
 
 func TestCLI_SetGetAndClear(t *testing.T) {
 	ctx := context.Background()
-	cfgPath := newTestConfigFile(t)
+	cfgPath, _ := newTestConfigFile(t, true)
 	alice := randomAccount(t)
 	bob := randomAccount(t)
 
@@ -113,4 +122,101 @@ func TestCLI_SetGetAndClear(t *testing.T) {
 	out.Reset()
 	require.ErrorContains(t, run(ctx, []string{"-c", cfgPath, "set", "--identity", alice, "--ttl", "1h", "extra"}, &out), "unexpected arguments")
 	require.ErrorContains(t, run(ctx, []string{"-c", cfgPath, "get", "--identity", alice, "extra"}, &out), "unexpected arguments")
+}
+
+func TestCLI_FlagValidationBatchReportingAndEmptyDBGuard(t *testing.T) {
+	ctx := context.Background()
+	alice := randomAccount(t)
+	bob := randomAccount(t)
+	carol := randomAccount(t)
+
+	t.Run("rejects --clear combined with --perms or --spaces", func(t *testing.T) {
+		cfgPath, _ := newTestConfigFile(t, true)
+		var out bytes.Buffer
+
+		err := run(ctx, []string{"-c", cfgPath, "set", "--identity", alice, "--clear", "--perms", "syncWrite"}, &out)
+		require.ErrorContains(t, err, "cannot combine --clear")
+
+		err = run(ctx, []string{"-c", cfgPath, "set", "--identity", alice, "--clear", "--spaces", "space.1"}, &out)
+		require.ErrorContains(t, err, "cannot combine --clear")
+	})
+
+	t.Run("rejects implausible --valid-until timestamps unless --allow-past", func(t *testing.T) {
+		cfgPath, _ := newTestConfigFile(t, true)
+		var out bytes.Buffer
+
+		// YYYYMMDD mistake (20271231 is in 1970).
+		err := run(ctx, []string{"-c", cfgPath, "set", "--identity", alice, "--valid-until", "20271231"}, &out)
+		require.ErrorContains(t, err, "must be in the future")
+
+		// Past RFC3339 timestamp.
+		err = run(ctx, []string{"-c", cfgPath, "set", "--identity", alice, "--valid-until", "2020-01-01T00:00:00Z"}, &out)
+		require.ErrorContains(t, err, "must be in the future")
+
+		// Year >= 2100 or millisecond unix timestamp.
+		err = run(ctx, []string{"-c", cfgPath, "set", "--identity", alice, "--valid-until", "4102444800"}, &out)
+		require.ErrorContains(t, err, "2100-01-01")
+		err = run(ctx, []string{"-c", cfgPath, "set", "--identity", alice, "--valid-until", "1893456000000"}, &out)
+		require.ErrorContains(t, err, "2100-01-01")
+		err = run(ctx, []string{"-c", cfgPath, "set", "--identity", alice, "--valid-until", "2100-01-01T00:00:00Z"}, &out)
+		require.ErrorContains(t, err, "2100-01-01")
+
+		// --allow-past permits past timestamps for tests while still enforcing < year 2100.
+		err = run(ctx, []string{"-c", cfgPath, "set", "--identity", alice, "--valid-until", "1700000000", "--allow-past"}, &out)
+		require.NoError(t, err)
+	})
+
+	t.Run("reports all non-Applied entries in a batch", func(t *testing.T) {
+		cfgPath, _ := newTestConfigFile(t, true)
+		var out bytes.Buffer
+
+		// Seed alice and carol at revision 50, leaving bob unset.
+		require.NoError(t, run(ctx, []string{"-c", cfgPath, "set", "--identity", alice, "--ttl", "1h", "--revision", "50"}, &out))
+		require.NoError(t, run(ctx, []string{"-c", cfgPath, "set", "--identity", carol, "--ttl", "1h", "--revision", "50"}, &out))
+
+		idFile := filepath.Join(t.TempDir(), "batch.txt")
+		require.NoError(t, os.WriteFile(idFile, []byte(fmt.Sprintf("%s\n%s\n%s\n", alice, bob, carol)), 0o600))
+
+		// Attempt batch set at stale revision 10: alice and carol both fail as GrantsStale while bob applies.
+		out.Reset()
+		err := run(ctx, []string{"-c", cfgPath, "set", "--identities-file", idFile, "--ttl", "2h", "--revision", "10"}, &out)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "2 of 3 entries not applied")
+		assert.Contains(t, err.Error(), alice)
+		assert.Contains(t, err.Error(), carol)
+
+		// Verify bob (the valid middle sibling) was still applied.
+		out.Reset()
+		require.NoError(t, run(ctx, []string{"-c", cfgPath, "get", "--identity", bob}, &out))
+		var rows []rowView
+		require.NoError(t, json.Unmarshal(out.Bytes(), &rows))
+		require.Len(t, rows, 1)
+		assert.Equal(t, uint64(10), rows[0].Revision)
+	})
+
+	t.Run("refuses empty database unless --allow-empty-db is passed", func(t *testing.T) {
+		cfgPath, dbName := newTestConfigFile(t, false)
+		var out bytes.Buffer
+
+		err := run(ctx, []string{"-c", cfgPath, "set", "--identity", alice, "--ttl", "1h"}, &out)
+		require.ErrorContains(t, err, "0 documents in \"spaces\" collection")
+
+		err = run(ctx, []string{"-c", cfgPath, "get", "--identity", alice}, &out)
+		require.ErrorContains(t, err, "0 documents in \"spaces\" collection")
+
+		// Verify no collections were created in the empty/mistyped database.
+		client, err := mongo.Connect(ctx, options.Client().ApplyURI("mongodb://localhost:27017"))
+		require.NoError(t, err)
+		defer func() {
+			_ = client.Disconnect(ctx)
+		}()
+		colls, err := client.Database(dbName).ListCollectionNames(ctx, bson.D{})
+		require.NoError(t, err)
+		assert.Empty(t, colls)
+
+		// Passing --allow-empty-db overrides the guard.
+		require.NoError(t, run(ctx, []string{"-c", cfgPath, "set", "--allow-empty-db", "--identity", alice, "--ttl", "1h"}, &out))
+		out.Reset()
+		require.NoError(t, run(ctx, []string{"--allow-empty-db", "-c", cfgPath, "get", "--identity", alice}, &out))
+	})
 }
