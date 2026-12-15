@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/net/peer"
@@ -350,7 +351,7 @@ func (r *rpcHandler) AclAddRecord(ctx context.Context, req *coordinatorproto.Acl
 			metric.TotalDur(time.Since(st)),
 			zap.String("addr", peer.CtxPeerAddr(ctx)),
 			metric.SpaceId(req.SpaceId),
-			zap.Error(err),
+			requestLogErr(err),
 		)
 	}()
 	rawRecordWithId, err := r.c.AclAddRecord(ctx, req.SpaceId, req.Payload)
@@ -396,7 +397,7 @@ func (r *rpcHandler) SpaceMakeShareable(ctx context.Context, req *coordinatorpro
 			metric.TotalDur(time.Since(st)),
 			zap.String("addr", peer.CtxPeerAddr(ctx)),
 			metric.SpaceId(req.SpaceId),
-			zap.Error(err),
+			requestLogErr(err),
 		)
 	}()
 	if err = r.c.MakeSpaceShareable(ctx, req.SpaceId); err != nil {
@@ -542,7 +543,7 @@ func (r *rpcHandler) AclUploadInvite(ctx context.Context, req *coordinatorproto.
 			metric.TotalDur(time.Since(st)),
 			metric.SpaceId(req.SpaceId),
 			zap.String("addr", peer.CtxPeerAddr(ctx)),
-			zap.Error(err),
+			requestLogErr(err),
 		)
 	}()
 
@@ -641,4 +642,11 @@ func (r *rpcHandler) SpaceChildren(ctx context.Context, req *coordinatorproto.Sp
 		})
 	}
 	return resp, nil
+}
+
+func requestLogErr(err error) zap.Field {
+	if errors.Is(err, auth.ErrGrantRequired) || auth.IsGrantDenied(err) {
+		return zap.Skip()
+	}
+	return zap.Error(err)
 }

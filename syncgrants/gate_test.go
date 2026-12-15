@@ -11,6 +11,7 @@ import (
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func TestCheckWrite(t *testing.T) {
@@ -105,5 +106,41 @@ func TestCheckWrite(t *testing.T) {
 		}})
 		require.NoError(t, err)
 		require.ErrorIs(t, fx.CheckWrite(ctx, carol, "space.1", OpAclUploadInvite), auth.ErrGrantRequired)
+	})
+
+	t.Run("observe mode never denies on DB or decode errors while enforced fails closed", func(t *testing.T) {
+		corruptDoc := func(t *testing.T, fx *storeFixture, id string) {
+			t.Helper()
+			_, err := fx.db.Db().Collection(fx.Config().EffectiveCollName()).InsertOne(ctx, bson.D{
+				{Key: "identity", Value: id},
+				{Key: "source", Value: SourcePP},
+				{Key: "grants", Value: "corrupt-not-an-array"},
+				{Key: "revision", Value: int64(1)},
+			})
+			require.NoError(t, err)
+		}
+
+		fxObserve := newStoreFixture(t, Config{Mode: ModeGrants, Enforced: false})
+		alice := newAccountIdentity(t)
+		corruptDoc(t, fxObserve, alice)
+
+		// Decode error in observe mode allows all gated ops and increments would_deny_total.
+		require.NoError(t, fxObserve.CheckWrite(ctx, alice, "space.1", OpSpaceMakeShareable))
+		require.NoError(t, fxObserve.CheckWrite(ctx, alice, "space.1", OpAclAddRecord))
+		require.NoError(t, fxObserve.CheckWrite(ctx, alice, "space.1", OpAclUploadInvite))
+		assert.Equal(t, 1.0, readCounterValue(t, fxObserve.metric.Registry(), "coordinator_sync_grants_would_deny_total", map[string]string{"op": OpSpaceMakeShareable}))
+		assert.Equal(t, 1.0, readCounterValue(t, fxObserve.metric.Registry(), "coordinator_sync_grants_would_deny_total", map[string]string{"op": OpAclAddRecord}))
+		assert.Equal(t, 1.0, readCounterValue(t, fxObserve.metric.Registry(), "coordinator_sync_grants_would_deny_total", map[string]string{"op": OpAclUploadInvite}))
+
+		// Query error (cancelled context) in observe mode also allows.
+		cancelledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		require.NoError(t, fxObserve.CheckWrite(cancelledCtx, newAccountIdentity(t), "space.1", OpAclAddRecord))
+		assert.Equal(t, 2.0, readCounterValue(t, fxObserve.metric.Registry(), "coordinator_sync_grants_would_deny_total", map[string]string{"op": OpAclAddRecord}))
+
+		// Enforced mode fails closed on the same decode error.
+		fxEnforced := newStoreFixture(t, Config{Mode: ModeGrants, Enforced: true})
+		corruptDoc(t, fxEnforced, alice)
+		require.Error(t, fxEnforced.CheckWrite(ctx, alice, "space.1", OpAclAddRecord))
 	})
 }

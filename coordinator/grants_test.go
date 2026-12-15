@@ -35,6 +35,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/anyproto/any-sync-coordinator/accountlimit"
 	"github.com/anyproto/any-sync-coordinator/accountlimit/mock_accountlimit"
@@ -651,5 +652,28 @@ func TestCoordinatorWriteGates(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Equal(t, unboundData, fs.blocks[unboundCid.String()])
+
+		// RequestLog must never log ErrGrantRequired next to content spaceId and identity.
+		for _, entry := range fx.metric.snapshot() {
+			for _, f := range entry.fields {
+				assert.NotEqual(t, zapcore.ErrorType, f.Type, "unexpected error field in %s RequestLog", entry.rpc)
+			}
+		}
+
+		// Non-grant errors continue to be logged in RequestLog.
+		fx.spaceStatus.EXPECT().Status(gomock.Any(), spaceId).Return(spacestatus.StatusEntry{
+			SpaceId:  spaceId,
+			Identity: "different.owner",
+			Type:     spacestatus.SpaceTypeRegular,
+		}, nil)
+		_, err = fx.drpcHandler.SpaceMakeShareable(ownerCtx, &coordinatorproto.SpaceMakeShareableRequest{SpaceId: spaceId})
+		require.ErrorIs(t, err, coordinatorproto.ErrForbidden)
+		logs := fx.metric.snapshot()
+		require.NotEmpty(t, logs)
+		last := logs[len(logs)-1]
+		assert.Equal(t, "coordinator.spaceMakeShareable", last.rpc)
+		assert.True(t, slices.ContainsFunc(last.fields, func(f zap.Field) bool {
+			return f.Type == zapcore.ErrorType
+		}))
 	})
 }
