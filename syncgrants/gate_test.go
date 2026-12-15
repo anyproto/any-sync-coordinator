@@ -124,23 +124,28 @@ func TestCheckWrite(t *testing.T) {
 		alice := newAccountIdentity(t)
 		corruptDoc(t, fxObserve, alice)
 
-		// Decode error in observe mode allows all gated ops and increments would_deny_total.
+		// Decode error in observe mode allows all gated ops and increments check_errors_total without polluting would_deny_total.
 		require.NoError(t, fxObserve.CheckWrite(ctx, alice, "space.1", OpSpaceMakeShareable))
 		require.NoError(t, fxObserve.CheckWrite(ctx, alice, "space.1", OpAclAddRecord))
 		require.NoError(t, fxObserve.CheckWrite(ctx, alice, "space.1", OpAclUploadInvite))
-		assert.Equal(t, 1.0, readCounterValue(t, fxObserve.metric.Registry(), "coordinator_sync_grants_would_deny_total", map[string]string{"op": OpSpaceMakeShareable}))
-		assert.Equal(t, 1.0, readCounterValue(t, fxObserve.metric.Registry(), "coordinator_sync_grants_would_deny_total", map[string]string{"op": OpAclAddRecord}))
-		assert.Equal(t, 1.0, readCounterValue(t, fxObserve.metric.Registry(), "coordinator_sync_grants_would_deny_total", map[string]string{"op": OpAclUploadInvite}))
+		assert.Equal(t, 1.0, readCounterValue(t, fxObserve.metric.Registry(), "coordinator_sync_grants_check_errors_total", map[string]string{"op": OpSpaceMakeShareable}))
+		assert.Equal(t, 1.0, readCounterValue(t, fxObserve.metric.Registry(), "coordinator_sync_grants_check_errors_total", map[string]string{"op": OpAclAddRecord}))
+		assert.Equal(t, 1.0, readCounterValue(t, fxObserve.metric.Registry(), "coordinator_sync_grants_check_errors_total", map[string]string{"op": OpAclUploadInvite}))
+		assert.Zero(t, readCounterValue(t, fxObserve.metric.Registry(), "coordinator_sync_grants_would_deny_total", map[string]string{"op": OpSpaceMakeShareable}))
+		assert.Zero(t, readCounterValue(t, fxObserve.metric.Registry(), "coordinator_sync_grants_would_deny_total", map[string]string{"op": OpAclAddRecord}))
+		assert.Zero(t, readCounterValue(t, fxObserve.metric.Registry(), "coordinator_sync_grants_would_deny_total", map[string]string{"op": OpAclUploadInvite}))
 
-		// Query error (cancelled context) in observe mode also allows.
+		// Query error (cancelled context) in observe mode also allows and increments check_errors_total.
 		cancelledCtx, cancel := context.WithCancel(ctx)
 		cancel()
 		require.NoError(t, fxObserve.CheckWrite(cancelledCtx, newAccountIdentity(t), "space.1", OpAclAddRecord))
-		assert.Equal(t, 2.0, readCounterValue(t, fxObserve.metric.Registry(), "coordinator_sync_grants_would_deny_total", map[string]string{"op": OpAclAddRecord}))
+		assert.Equal(t, 2.0, readCounterValue(t, fxObserve.metric.Registry(), "coordinator_sync_grants_check_errors_total", map[string]string{"op": OpAclAddRecord}))
+		assert.Zero(t, readCounterValue(t, fxObserve.metric.Registry(), "coordinator_sync_grants_would_deny_total", map[string]string{"op": OpAclAddRecord}))
 
-		// Enforced mode fails closed on the same decode error.
+		// Enforced mode increments check_errors_total and fails closed on the same decode error.
 		fxEnforced := newStoreFixture(t, Config{Mode: ModeGrants, Enforced: true})
 		corruptDoc(t, fxEnforced, alice)
 		require.Error(t, fxEnforced.CheckWrite(ctx, alice, "space.1", OpAclAddRecord))
+		assert.Equal(t, 1.0, readCounterValue(t, fxEnforced.metric.Registry(), "coordinator_sync_grants_check_errors_total", map[string]string{"op": OpAclAddRecord}))
 	})
 }

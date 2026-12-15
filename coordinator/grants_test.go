@@ -653,14 +653,29 @@ func TestCoordinatorWriteGates(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, unboundData, fs.blocks[unboundCid.String()])
 
-		// RequestLog must never log ErrGrantRequired next to content spaceId and identity.
+		// RequestLog must log neutral "access denied" on grant denials while never logging ErrGrantRequired and preserving spaceId.
+		var deniedLogs int
 		for _, entry := range fx.metric.snapshot() {
+			var hasSpaceId bool
 			for _, f := range entry.fields {
-				assert.NotEqual(t, zapcore.ErrorType, f.Type, "unexpected error field in %s RequestLog", entry.rpc)
+				if f.Key == "spaceId" {
+					hasSpaceId = true
+				}
+				if f.Type == zapcore.ErrorType {
+					loggedErr, _ := f.Interface.(error)
+					require.NotNil(t, loggedErr)
+					assert.False(t, auth.IsGrantDenied(loggedErr), "ErrGrantRequired leaked in %s RequestLog", entry.rpc)
+					assert.EqualError(t, loggedErr, "access denied")
+					deniedLogs++
+				}
+			}
+			if entry.rpc != "coordinator.accountGrantsSet" {
+				assert.True(t, hasSpaceId, "missing spaceId field in %s RequestLog", entry.rpc)
 			}
 		}
+		assert.Equal(t, 4, deniedLogs)
 
-		// Non-grant errors continue to be logged in RequestLog.
+		// Non-grant errors continue to be logged unchanged in RequestLog.
 		fx.spaceStatus.EXPECT().Status(gomock.Any(), spaceId).Return(spacestatus.StatusEntry{
 			SpaceId:  spaceId,
 			Identity: "different.owner",
@@ -673,7 +688,11 @@ func TestCoordinatorWriteGates(t *testing.T) {
 		last := logs[len(logs)-1]
 		assert.Equal(t, "coordinator.spaceMakeShareable", last.rpc)
 		assert.True(t, slices.ContainsFunc(last.fields, func(f zap.Field) bool {
-			return f.Type == zapcore.ErrorType
+			if f.Type != zapcore.ErrorType {
+				return false
+			}
+			loggedErr, _ := f.Interface.(error)
+			return loggedErr != nil && loggedErr.Error() == coordinatorproto.ErrForbidden.Error()
 		}))
 	})
 }
