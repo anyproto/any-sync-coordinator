@@ -51,6 +51,44 @@ syncGrants:
 		assert.Equal(t, 12*time.Hour, cfg.SyncGrants.EffectiveMaxReceiptPeriod())
 	})
 
+	t.Run("supports YAML anchors and aliases defined outside syncGrants while still rejecting unknown fields", func(t *testing.T) {
+		withAnchors := `
+sharedPerms: &sharedPerms
+  - syncWrite
+  - fileWrite
+sharedGrantsBase: &sharedGrantsBase
+  mode: grants
+  enforced: true
+syncGrants:
+  <<: *sharedGrantsBase
+  defaultGrant:
+    perms: *sharedPerms
+    allSpaces: true
+    validPeriod: 2h
+`
+		path := filepath.Join(t.TempDir(), "anchors.yml")
+		require.NoError(t, os.WriteFile(path, []byte(withAnchors), 0o600))
+
+		cfg, err := NewFromFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, syncgrants.ModeGrants, cfg.SyncGrants.EffectiveMode())
+		assert.True(t, cfg.SyncGrants.Enforced)
+		require.NotNil(t, cfg.SyncGrants.DefaultGrant)
+		assert.Equal(t, []string{"syncWrite", "fileWrite"}, cfg.SyncGrants.DefaultGrant.Perms)
+
+		badMergedAnchor := `
+badBase: &badBase
+  mode: grants
+  typoKeyInAnchor: true
+syncGrants:
+  <<: *badBase
+`
+		badPath := filepath.Join(t.TempDir(), "bad_anchors.yml")
+		require.NoError(t, os.WriteFile(badPath, []byte(badMergedAnchor), 0o600))
+		_, err = NewFromFile(badPath)
+		require.ErrorContains(t, err, "typoKeyInAnchor")
+	})
+
 	t.Run("rejects unknown keys and invalid combinations under syncGrants", func(t *testing.T) {
 		cases := []struct {
 			name string

@@ -1,16 +1,15 @@
 package syncgrants
 
 import (
-	"bytes"
-	"errors"
 	"fmt"
-	"io"
 	"math"
+	"math/bits"
 	"runtime"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/auth/authproto"
 	"gopkg.in/yaml.v3"
 )
@@ -45,24 +44,55 @@ const (
 	defaultReceiptBurst     = 10
 	defaultLimiterTTL       = 2 * time.Minute
 	maxLimiterTTL           = 24 * time.Hour
+
+	placeholderNetworkId   = "N4N1wDHFpFpovXBqdbq2TDXE9tXdXbtV1eTJFpKJW4YeaJqR12"
+	ed25519ProtoPubKeySize = 36
+	ed25519SignatureSize   = 64
 )
 
-var reservedCollNames = []string{
-	"accountLimit",
-	"aclEventLog",
-	"childSpacesLock",
-	"deletionLog",
-	"fileUsage",
-	"identities",
-	"identityRepo",
-	"inboxMessages",
-	"invites",
-	"log",
-	"nodeConf",
-	"nodeconf",
-	"settings",
-	"spaces",
-}
+var (
+	reservedCollNames = []string{
+		"accountLimit",
+		"aclEventLog",
+		"childSpacesLock",
+		"deletionLog",
+		"fileUsage",
+		"identities",
+		"identityRepo",
+		"inboxMessages",
+		"invites",
+		"log",
+		"nodeConf",
+		"nodeconf",
+		"settings",
+		"spaces",
+	}
+	allowedConfigFields = []string{
+		"cohortCollName",
+		"collName",
+		"defaultGrant",
+		"emptyRetryAfter",
+		"enforced",
+		"maxReceiptPeriod",
+		"maxSignConcurrency",
+		"mode",
+		"providers",
+		"receiptBurst",
+		"receiptCacheTTL",
+		"receiptRate",
+	}
+	allowedDefaultGrantFields = []string{
+		"allSpaces",
+		"perms",
+		"spaces",
+		"validPeriod",
+		"validUntil",
+	}
+	allowedProviderFields = []string{
+		"peerIds",
+		"sources",
+	}
+)
 
 // Config configures the coordinator sync grants store and enforcement behavior.
 type Config struct {
@@ -80,11 +110,11 @@ type Config struct {
 	Enforced           bool                `yaml:"enforced"`
 }
 
-// UnmarshalYAML decodes Config strictly so unknown YAML fields fail closed.
+// UnmarshalYAML decodes Config strictly on the YAML AST so unknown fields fail closed while preserving document anchors.
 func (c *Config) UnmarshalYAML(value *yaml.Node) error {
 	type rawConfig Config
 	var raw rawConfig
-	if err := decodeKnownFields(value, &raw); err != nil {
+	if err := decodeKnownFields(value, allowedConfigFields, "syncgrants.Config", &raw); err != nil {
 		return err
 	}
 	*c = Config(raw)
@@ -225,6 +255,9 @@ func (c Config) Validate() error {
 	if c.ReceiptCacheTTL < 0 {
 		return fmt.Errorf("invalid syncGrants.receiptCacheTTL %v: must be >= 0", c.ReceiptCacheTTL)
 	}
+	if c.ReceiptCacheTTL > 0 && c.ReceiptCacheTTL < time.Second {
+		return fmt.Errorf("invalid syncGrants.receiptCacheTTL %v: must be >= 1s", c.ReceiptCacheTTL)
+	}
 	if math.IsNaN(c.ReceiptRate) || math.IsInf(c.ReceiptRate, 0) || c.ReceiptRate < 0 {
 		return fmt.Errorf("invalid syncGrants.receiptRate %v: must be finite and >= 0", c.ReceiptRate)
 	}
@@ -256,20 +289,21 @@ type DefaultGrantConfig struct {
 	AllSpaces   bool          `yaml:"allSpaces"`
 }
 
-// UnmarshalYAML decodes DefaultGrantConfig strictly so unknown YAML fields fail closed.
+// UnmarshalYAML decodes DefaultGrantConfig strictly on the YAML AST so unknown fields fail closed while preserving anchors.
 func (d *DefaultGrantConfig) UnmarshalYAML(value *yaml.Node) error {
 	type rawDefaultGrantConfig DefaultGrantConfig
 	var raw rawDefaultGrantConfig
-	if err := decodeKnownFields(value, &raw); err != nil {
+	if err := decodeKnownFields(value, allowedDefaultGrantFields, "syncgrants.DefaultGrantConfig", &raw); err != nil {
 		return err
 	}
 	*d = DefaultGrantConfig(raw)
 	return nil
 }
 
-// Validate checks permission names, scope, and lifetime parameters of the fallback grant.
+// Validate checks permission names, scope, lifetime parameters, and receipt size bounds of the fallback grant.
 func (d DefaultGrantConfig) Validate() error {
-	if _, err := ParsePermNames(d.Perms); err != nil {
+	perms, err := ParsePermNames(d.Perms)
+	if err != nil {
 		return fmt.Errorf("syncGrants.defaultGrant.perms: %w", err)
 	}
 	if d.AllSpaces && len(d.Spaces) > 0 {
@@ -288,6 +322,22 @@ func (d DefaultGrantConfig) Validate() error {
 	}
 	if d.ValidUntil == 0 && d.ValidPeriod == 0 {
 		return fmt.Errorf("syncGrants.defaultGrant: requires validUntil or validPeriod")
+	}
+	if !d.AllSpaces {
+		spaces := slices.Clone(d.Spaces)
+		slices.Sort(spaces)
+		spaces = slices.Compact(spaces)
+		sampleValidUntil := max(d.ValidUntil, uint64(math.MaxUint32))
+		sampleGrant := &authproto.Grant{
+			Perms:      perms,
+			ValidUntil: sampleValidUntil,
+			Scope: &authproto.Grant_Spaces{
+				Spaces: &authproto.SpaceList{SpaceIds: spaces},
+			},
+		}
+		if !grantsFitMaxReceiptSize(nil, []*authproto.Grant{sampleGrant}, sampleValidUntil) {
+			return fmt.Errorf("syncGrants.defaultGrant.spaces: receipt size exceeds %d bytes", auth.MaxReceiptSize)
+		}
 	}
 	return nil
 }
@@ -335,11 +385,11 @@ type ProviderConfig struct {
 	Sources []string `yaml:"sources"`
 }
 
-// UnmarshalYAML decodes ProviderConfig strictly so unknown YAML fields fail closed.
+// UnmarshalYAML decodes ProviderConfig strictly on the YAML AST so unknown fields fail closed while preserving anchors.
 func (p *ProviderConfig) UnmarshalYAML(value *yaml.Node) error {
 	type rawProviderConfig ProviderConfig
 	var raw rawProviderConfig
-	if err := decodeKnownFields(value, &raw); err != nil {
+	if err := decodeKnownFields(value, allowedProviderFields, "syncgrants.ProviderConfig", &raw); err != nil {
 		return err
 	}
 	*p = ProviderConfig(raw)
@@ -405,20 +455,85 @@ func validateCollName(field, name string) error {
 	return nil
 }
 
-func decodeKnownFields[T any](node *yaml.Node, dst *T) error {
-	if node == nil || (node.Kind == yaml.ScalarNode && node.ShortTag() == "!!null") {
+func decodeKnownFields[T any](node *yaml.Node, allowed []string, typeName string, dst *T) error {
+	target := node
+	for target != nil && target.Kind == yaml.AliasNode {
+		target = target.Alias
+	}
+	if target == nil || (target.Kind == yaml.ScalarNode && target.ShortTag() == "!!null") {
 		var zero T
 		*dst = zero
 		return nil
 	}
-	raw, err := yaml.Marshal(node)
-	if err != nil {
+	if err := validateMappingKeys(target, allowed, typeName); err != nil {
 		return err
 	}
-	dec := yaml.NewDecoder(bytes.NewReader(raw))
-	dec.KnownFields(true)
-	if err = dec.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
-		return err
+	return node.Decode(dst)
+}
+
+func validateMappingKeys(node *yaml.Node, allowed []string, typeName string) error {
+	for node != nil && node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	if node == nil || node.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		keyNode := node.Content[i]
+		valNode := node.Content[i+1]
+		for keyNode != nil && keyNode.Kind == yaml.AliasNode {
+			keyNode = keyNode.Alias
+		}
+		if keyNode == nil {
+			continue
+		}
+		if keyNode.ShortTag() == "!!merge" {
+			target := valNode
+			for target != nil && target.Kind == yaml.AliasNode {
+				target = target.Alias
+			}
+			if target != nil && target.Kind == yaml.SequenceNode {
+				for _, item := range target.Content {
+					if err := validateMappingKeys(item, allowed, typeName); err != nil {
+						return err
+					}
+				}
+			} else if err := validateMappingKeys(target, allowed, typeName); err != nil {
+				return err
+			}
+			continue
+		}
+		if !slices.Contains(allowed, keyNode.Value) {
+			return fmt.Errorf("yaml: line %d: field %q not found in type %s", keyNode.Line, keyNode.Value, typeName)
+		}
 	}
 	return nil
+}
+
+func grantsFitMaxReceiptSize(accountBytes []byte, grants []*authproto.Grant, validUntil uint64) bool {
+	if len(grants) == 0 {
+		return true
+	}
+	var placeholderAcc [ed25519ProtoPubKeySize]byte
+	if len(accountBytes) == 0 {
+		accountBytes = placeholderAcc[:]
+	}
+	if validUntil == 0 {
+		validUntil = math.MaxUint32
+	}
+	payload := authproto.ReceiptPayload{
+		Version:         auth.ReceiptVersion,
+		NetworkId:       placeholderNetworkId,
+		AccountIdentity: accountBytes,
+		IssuedAt:        validUntil,
+		ValidUntil:      validUntil,
+		Grants:          grants,
+	}
+	payloadSize := payload.SizeVT()
+	signedSize := 1 + varintSize(uint64(payloadSize)) + payloadSize + 1 + 1 + ed25519SignatureSize
+	return signedSize <= auth.MaxReceiptSize
+}
+
+func varintSize(v uint64) int {
+	return (bits.Len64(v|1) + 6) / 7
 }

@@ -56,6 +56,19 @@ type setOptions struct {
 	allowEmptyDB   bool
 }
 
+type adminBatchStore interface {
+	StoredRevision(ctx context.Context, identity, source string) (uint64, error)
+	Set(ctx context.Context, entries []*coordinatorproto.AccountGrantsEntry) ([]*coordinatorproto.AccountGrantsResult, error)
+}
+
+type adminBatchArgs struct {
+	out        io.Writer
+	identities []string
+	grants     []*authproto.Grant
+	revision   uint64
+	nowMs      uint64
+	chunkSize  int
+}
 type getOptions struct {
 	configPath   string
 	identity     string
@@ -274,30 +287,57 @@ func runSet(ctx context.Context, globals globalArgs, args []string, out io.Write
 	}
 	defer handle.close(ctx)
 
-	nowMs := uint64(max(1, time.Now().UnixMilli()))
+	if err := applyAdminBatches(ctx, handle.grants, adminBatchArgs{
+		out:        out,
+		identities: identities,
+		grants:     grants,
+		revision:   opts.revision,
+		nowMs:      uint64(max(1, time.Now().UnixMilli())),
+		chunkSize:  syncgrants.MaxBatchEntries,
+	}); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "applied %s grants for %d account(s)\n", syncgrants.SourceAdmin, len(identities))
+	return nil
+}
+
+func applyAdminBatches(ctx context.Context, store adminBatchStore, batch adminBatchArgs) error {
+	chunkSize := batch.chunkSize
+	if chunkSize <= 0 {
+		chunkSize = syncgrants.MaxBatchEntries
+	}
 	var failures []string
-	for start := 0; start < len(identities); start += syncgrants.MaxBatchEntries {
-		chunk := identities[start:min(start+syncgrants.MaxBatchEntries, len(identities))]
+	reportAndWrap := func(err error) error {
+		if len(failures) == 0 {
+			return err
+		}
+		for _, f := range failures {
+			fmt.Fprintf(batch.out, "non-applied entry before error: %s\n", f)
+		}
+		return fmt.Errorf("%w (after %d non-applied entries: %s)", err, len(failures), strings.Join(failures, "; "))
+	}
+	for start := 0; start < len(batch.identities); start += chunkSize {
+		chunk := batch.identities[start:min(start+chunkSize, len(batch.identities))]
 		entries := make([]*coordinatorproto.AccountGrantsEntry, len(chunk))
 		for i, id := range chunk {
-			rev := opts.revision
+			rev := batch.revision
 			if rev == 0 {
-				storedRev, revErr := handle.grants.StoredRevision(ctx, id, syncgrants.SourceAdmin)
+				storedRev, revErr := store.StoredRevision(ctx, id, syncgrants.SourceAdmin)
 				if revErr != nil {
-					return revErr
+					return reportAndWrap(revErr)
 				}
-				rev = max(storedRev+1, nowMs)
+				rev = max(storedRev+1, batch.nowMs)
 			}
 			entries[i] = &coordinatorproto.AccountGrantsEntry{
 				Identity: id,
 				Source:   syncgrants.SourceAdmin,
-				Grants:   grants,
+				Grants:   batch.grants,
 				Revision: rev,
 			}
 		}
-		results, setErr := handle.grants.Set(ctx, entries)
+		results, setErr := store.Set(ctx, entries)
 		if setErr != nil {
-			return setErr
+			return reportAndWrap(setErr)
 		}
 		for i, res := range results {
 			if res.Status != coordinatorproto.AccountGrantsStatus_GrantsApplied {
@@ -308,9 +348,8 @@ func runSet(ctx context.Context, globals globalArgs, args []string, out io.Write
 	}
 	if len(failures) > 0 {
 		return fmt.Errorf("%d of %d entries not applied: %s",
-			len(failures), len(identities), strings.Join(failures, "; "))
+			len(failures), len(batch.identities), strings.Join(failures, "; "))
 	}
-	fmt.Fprintf(out, "applied %s grants for %d account(s)\n", syncgrants.SourceAdmin, len(identities))
 	return nil
 }
 
