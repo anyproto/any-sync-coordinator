@@ -24,6 +24,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/anyproto/any-sync-coordinator/db"
+	"github.com/anyproto/any-sync-coordinator/inbox"
 )
 
 // CName is the component name of the sync grants store.
@@ -66,6 +67,10 @@ type configProvider interface {
 	GetSyncGrants() Config
 }
 
+type inboxConfigProvider interface {
+	GetInbox() inbox.Config
+}
+
 type syncGrants struct {
 	enforcedGauge    prometheus.Gauge
 	metric           metric.Metric
@@ -94,9 +99,20 @@ func (s *syncGrants) Name() string {
 
 func (s *syncGrants) Init(a *app.App) error {
 	s.db = a.MustComponent(db.CName).(db.Database)
-	s.conf = a.MustComponent("config").(configProvider).GetSyncGrants()
+	cfgComp := a.MustComponent("config")
+	s.conf = cfgComp.(configProvider).GetSyncGrants()
 	if err := s.conf.Validate(); err != nil {
 		return err
+	}
+	if inboxCfg, ok := cfgComp.(inboxConfigProvider); ok {
+		if inboxColl := inboxCfg.GetInbox().CollName; inboxColl != "" {
+			if inboxColl == s.conf.EffectiveCollName() {
+				return fmt.Errorf("invalid syncGrants.collName %q: collides with inbox.collName", inboxColl)
+			}
+			if inboxColl == s.conf.EffectiveCohortCollName() {
+				return fmt.Errorf("invalid syncGrants.cohortCollName %q: collides with inbox.collName", inboxColl)
+			}
+		}
 	}
 	if comp := a.Component(metric.CName); comp != nil {
 		s.metric = comp.(metric.Metric)
