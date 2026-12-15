@@ -52,6 +52,12 @@ type mongoProvider interface {
 	GetMongo() Mongo
 }
 
+type txCommitKey struct{}
+
+type txCommitCallbacks struct {
+	fns []func()
+}
+
 type database struct {
 	db *mongo.Database
 }
@@ -78,8 +84,10 @@ func (d *database) Db() *mongo.Database {
 
 func (d *database) Tx(ctx context.Context, f func(txCtx mongo.SessionContext) error) error {
 	client := d.db.Client()
-	return client.UseSessionWithOptions(
-		ctx,
+	var cbs txCommitCallbacks
+	ctxWithCb := context.WithValue(ctx, txCommitKey{}, &cbs)
+	err := client.UseSessionWithOptions(
+		ctxWithCb,
 		options.Session().SetDefaultReadConcern(readconcern.Majority()),
 		func(sessCtx mongo.SessionContext) error {
 			// WithTransaction transparently retries the whole callback on
@@ -89,9 +97,30 @@ func (d *database) Tx(ctx context.Context, f func(txCtx mongo.SessionContext) er
 			// deadline. This is the mongo-recommended retry loop; without it
 			// a WriteConflict under concurrency fails the caller instead of
 			// being retried.
-			_, err := sessCtx.WithTransaction(ctx, func(txCtx mongo.SessionContext) (interface{}, error) {
+			_, txErr := sessCtx.WithTransaction(ctxWithCb, func(txCtx mongo.SessionContext) (interface{}, error) {
+				cbs.fns = cbs.fns[:0]
 				return nil, f(txCtx)
 			})
-			return err
+			return txErr
 		})
+	if err != nil {
+		return err
+	}
+	for _, fn := range cbs.fns {
+		fn()
+	}
+	return nil
+}
+
+// OnCommit registers fn to run after the enclosing Database.Tx commits.
+// When ctx is not inside Database.Tx, fn runs immediately.
+func OnCommit(ctx context.Context, fn func()) {
+	if fn == nil {
+		return
+	}
+	if cb, ok := ctx.Value(txCommitKey{}).(*txCommitCallbacks); ok && cb != nil {
+		cb.fns = append(cb.fns, fn)
+		return
+	}
+	fn()
 }

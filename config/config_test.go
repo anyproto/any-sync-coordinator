@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-coordinator/spacestatus"
 	"github.com/anyproto/any-sync-coordinator/syncgrants"
 )
 
@@ -18,6 +19,17 @@ func TestNewFromFile(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, syncgrants.ModeOpen, cfg.SyncGrants.EffectiveMode())
 		assert.False(t, cfg.SyncGrants.Enforced)
+	})
+
+	t.Run("ignores legacy spaceStatus.collName key and keeps spaces collection fixed", func(t *testing.T) {
+		raw := "spaceStatus:\n  collName: legacyUnusedSpacesColl\n  runSeconds: 15\n  deletionPeriodDays: 3\n"
+		path := filepath.Join(t.TempDir(), "legacy_spacestatus.yml")
+		require.NoError(t, os.WriteFile(path, []byte(raw), 0o600))
+
+		cfg, err := NewFromFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, 15, cfg.SpaceStatus.RunSeconds)
+		assert.Equal(t, "spaces", spacestatus.DefaultSpacesCollName)
 	})
 
 	t.Run("loads valid syncGrants config", func(t *testing.T) {

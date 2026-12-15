@@ -186,6 +186,28 @@ func TestCLI_CohortSubcommands(t *testing.T) {
 	require.NoError(t, run(ctx, []string{"-c", cfgPath, "cohort", "drop"}, &out))
 	assert.Contains(t, out.String(), "dropped transition cohort")
 
+	// Dropping again when _meta is absent fails closed instead of silently dropping.
+	out.Reset()
+	require.ErrorContains(t, run(ctx, []string{"-c", cfgPath, "cohort", "drop"}, &out), "_meta sentinel not found")
+
+	// After cohort drop, deleting alice's tech space and running cohort reconcile tombstones alice's transition grant.
+	_, err = spacesColl.UpdateOne(ctx,
+		bson.D{{Key: "_id", Value: "tech.alice"}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: spacestatus.SpaceStatusDeleted}}}},
+	)
+	require.NoError(t, err)
+
+	out.Reset()
+	require.NoError(t, run(ctx, []string{"-c", cfgPath, "cohort", "reconcile"}, &out))
+	assert.Contains(t, out.String(), "reconciled transition grants: tombstoned 1 of 1 active account(s)")
+
+	out.Reset()
+	require.NoError(t, run(ctx, []string{"-c", cfgPath, "get", "--identity", alice}, &out))
+	rows = nil
+	require.NoError(t, json.Unmarshal(out.Bytes(), &rows))
+	require.Len(t, rows, 1)
+	assert.Empty(t, rows[0].Grants)
+
 	// Missing expiry on cohort grant/apply does not mention --clear; unexpected trailing args fail closed.
 	out.Reset()
 	err = run(ctx, []string{"-c", cfgPath, "cohort", "grant"}, &out)
@@ -195,6 +217,7 @@ func TestCLI_CohortSubcommands(t *testing.T) {
 	require.ErrorContains(t, run(ctx, []string{"-c", cfgPath, "cohort", "snapshot", "extra"}, &out), "unexpected arguments")
 	require.ErrorContains(t, run(ctx, []string{"-c", cfgPath, "cohort", "grant", "--ttl", "1h", "extra"}, &out), "unexpected arguments")
 	require.ErrorContains(t, run(ctx, []string{"-c", cfgPath, "cohort", "apply", "--ttl", "1h", "extra"}, &out), "unexpected arguments")
+	require.ErrorContains(t, run(ctx, []string{"-c", cfgPath, "cohort", "reconcile", "extra"}, &out), "unexpected arguments")
 	require.ErrorContains(t, run(ctx, []string{"-c", cfgPath, "cohort", "drop", "extra"}, &out), "unexpected arguments")
 }
 

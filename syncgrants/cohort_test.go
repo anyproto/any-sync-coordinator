@@ -135,6 +135,14 @@ func TestCohort_SnapshotFreezeApplyAndRerun(t *testing.T) {
 	require.NoError(t, err)
 	assert.Greater(t, updatedRows[0].Revision, rev1)
 	assert.Equal(t, date2, updatedRows[0].Grants[0].ValidUntil)
+
+	// Verify _meta recorded validUntil after CohortApply.
+	var meta cohortMetaDoc
+	err = fx.db.Db().Collection(defaultCohortCollName).FindOne(ctx, bson.D{{Key: "_id", Value: cohortMetaId}}).Decode(&meta)
+	require.NoError(t, err)
+	assert.True(t, meta.Frozen)
+	assert.Empty(t, meta.ActiveOp)
+	assert.Equal(t, int64(date2), meta.ValidUntil)
 }
 
 func TestCohort_SpaceRemoveHookTombstonesAndDrop(t *testing.T) {
@@ -202,12 +210,49 @@ func TestCohort_SpaceRemoveHookTombstonesAndDrop(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, pBefore.Grants, 1)
 
-	// Final deletion of alice's tech space passes ONLY spaceId ("tech.alice") inside db.Tx.
-	require.NoError(t, database.Tx(ctx, func(txCtx mongo.SessionContext) error {
-		return removeHook(txCtx, "tech.alice")
-	}))
+	// Final deletion of a space marks status=SpaceStatusDeleted in spaces before invoking spaceRemoveHooks inside db.Tx.
+	finalizeDeleteTx := func(spaceId string) error {
+		return database.Tx(ctx, func(txCtx mongo.SessionContext) error {
+			if _, updErr := spacesColl.UpdateOne(
+				txCtx,
+				bson.D{{Key: "_id", Value: spaceId}},
+				bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: spacestatus.SpaceStatusDeleted}}}},
+			); updErr != nil {
+				return updErr
+			}
+			return removeHook(txCtx, spaceId)
+		})
+	}
 
-	// Alice is removed from cohort, her transition grant is tombstoned, and her cached receipt is invalidated.
+	// Aborted transaction must NOT invalidate alice's cached receipt or commit tombstone.
+	err = database.Tx(ctx, func(txCtx mongo.SessionContext) error {
+		if _, updErr := spacesColl.UpdateOne(
+			txCtx,
+			bson.D{{Key: "_id", Value: "tech.alice"}},
+			bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: spacestatus.SpaceStatusDeleted}}}},
+		); updErr != nil {
+			return updErr
+		}
+		if hookErr := removeHook(txCtx, "tech.alice"); hookErr != nil {
+			return hookErr
+		}
+		// Inside uncommitted tx, cached receipt is still present.
+		rMidTx, issueErr := sg.IssueReceipt(ctx, netKey, alicePub)
+		if issueErr != nil {
+			return issueErr
+		}
+		assert.Equal(t, rBefore.Receipt, rMidTx.Receipt)
+		return assert.AnError
+	})
+	require.ErrorIs(t, err, assert.AnError)
+
+	rAfterAbort, err := sg.IssueReceipt(ctx, netKey, alicePub)
+	require.NoError(t, err)
+	assert.Equal(t, rBefore.Receipt, rAfterAbort.Receipt)
+
+	// Committed final deletion removes alice from cohort, tombstones transition grant, and invalidates cached receipt post-commit.
+	require.NoError(t, finalizeDeleteTx("tech.alice"))
+
 	aliceRows, err := sg.Get(ctx, alice)
 	require.NoError(t, err)
 	require.Len(t, aliceRows, 1)
@@ -222,14 +267,22 @@ func TestCohort_SpaceRemoveHookTombstonesAndDrop(t *testing.T) {
 	assert.Empty(t, pAfter.Grants)
 
 	// Bob has two tech spaces: deleting tech.bob.1 keeps Bob in cohort until tech.bob.2 is deleted.
-	require.NoError(t, database.Tx(ctx, func(txCtx mongo.SessionContext) error {
-		return removeHook(txCtx, "tech.bob.1")
-	}))
+	require.NoError(t, finalizeDeleteTx("tech.bob.1"))
 	require.NoError(t, sg.CheckWrite(ctx, bob, "any.space", OpSpaceMakeShareable))
 
-	require.NoError(t, database.Tx(ctx, func(txCtx mongo.SessionContext) error {
-		return removeHook(txCtx, "tech.bob.2")
-	}))
+	// If another live tech-like space exists in spaces when the snapshotted list empties, Bob is not tombstoned until it too is deleted.
+	_, err = spacesColl.InsertOne(ctx, bson.D{
+		{Key: "_id", Value: "tech.bob.extra"},
+		{Key: "identity", Value: bob},
+		{Key: "type", Value: spacestatus.SpaceTypeTech},
+		{Key: "status", Value: spacestatus.SpaceStatusCreated},
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, finalizeDeleteTx("tech.bob.2"))
+	require.NoError(t, sg.CheckWrite(ctx, bob, "any.space", OpSpaceMakeShareable))
+
+	require.NoError(t, finalizeDeleteTx("tech.bob.extra"))
 	require.ErrorIs(t, sg.CheckWrite(ctx, bob, "any.space", OpSpaceMakeShareable), auth.ErrGrantRequired)
 
 	// Now 0 accounts remain in the cohort, yet sentinel _meta keeps it frozen so a rerun NEVER rescans spaces!
@@ -326,4 +379,159 @@ func TestCohort_RealSpaceStatusDeleterIntegration(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	assert.Empty(t, rows[0].Grants)
+}
+
+func TestCohort_DeletedBetweenFreezeAndGrantReconcileAndMetaCoordination(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("deleted accounts between snapshot and grant are skipped or tombstoned and reconcile sweeps post-drop", func(t *testing.T) {
+		fx := newStoreFixture(t, Config{Mode: ModeGrants, Enforced: true})
+		spacesColl := fx.db.Db().Collection(spacestatus.DefaultSpacesCollName)
+
+		alice := newAccountIdentity(t)
+		bob := newAccountIdentity(t)
+		carol := newAccountIdentity(t)
+
+		_, err := spacesColl.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "tech.alice"}, {Key: "identity", Value: alice}, {Key: "type", Value: spacestatus.SpaceTypeTech}, {Key: "status", Value: spacestatus.SpaceStatusCreated}},
+			bson.D{{Key: "_id", Value: "tech.bob"}, {Key: "identity", Value: bob}, {Key: "type", Value: spacestatus.SpaceTypeTech}, {Key: "status", Value: spacestatus.SpaceStatusCreated}},
+			bson.D{{Key: "_id", Value: "tech.carol"}, {Key: "identity", Value: carol}, {Key: "type", Value: spacestatus.SpaceTypeTech}, {Key: "status", Value: spacestatus.SpaceStatusCreated}},
+		})
+		require.NoError(t, err)
+
+		snap, err := fx.CohortSnapshot(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 3, snap.Accounts)
+
+		// Alice's tech space is deleted BEFORE the first CohortGrant (without removeSpaceTx firing).
+		_, err = spacesColl.UpdateOne(ctx,
+			bson.D{{Key: "_id", Value: "tech.alice"}},
+			bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: spacestatus.SpaceStatusDeleted}}}},
+		)
+		require.NoError(t, err)
+
+		exp := uint64(time.Now().Add(24 * time.Hour).Unix())
+		applied, err := fx.CohortGrant(ctx, exp)
+		require.NoError(t, err)
+		assert.Equal(t, 2, applied)
+
+		aliceRows, err := fx.Get(ctx, alice)
+		require.NoError(t, err)
+		assert.Empty(t, aliceRows, "deleted alice must be skipped by CohortGrant")
+
+		// Now Bob's tech space is deleted AFTER Bob already received a transition grant; re-running CohortGrant tombstones Bob.
+		_, err = spacesColl.UpdateOne(ctx,
+			bson.D{{Key: "_id", Value: "tech.bob"}},
+			bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: spacestatus.SpaceStatusDeleted}}}},
+		)
+		require.NoError(t, err)
+
+		applied, err = fx.CohortGrant(ctx, exp+3600)
+		require.NoError(t, err)
+		assert.Equal(t, 1, applied)
+
+		bobRows, err := fx.Get(ctx, bob)
+		require.NoError(t, err)
+		require.Len(t, bobRows, 1)
+		assert.Empty(t, bobRows[0].Grants, "deleted bob must have existing transition grant tombstoned")
+
+		// Drop the cohort collection, then delete Carol's tech space and run CohortReconcile.
+		require.NoError(t, fx.CohortDrop(ctx))
+		_, err = spacesColl.UpdateOne(ctx,
+			bson.D{{Key: "_id", Value: "tech.carol"}},
+			bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: spacestatus.SpaceStatusDeleted}}}},
+		)
+		require.NoError(t, err)
+
+		rec, err := fx.CohortReconcile(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 1, rec.Checked)
+		assert.Equal(t, 1, rec.Tombstoned)
+
+		carolRows, err := fx.Get(ctx, carol)
+		require.NoError(t, err)
+		require.Len(t, carolRows, 1)
+		assert.Empty(t, carolRows[0].Grants)
+
+		// Second reconcile sees 0 active transition grants left.
+		rec2, err := fx.CohortReconcile(ctx)
+		require.NoError(t, err)
+		assert.Zero(t, rec2.Checked)
+		assert.Zero(t, rec2.Tombstoned)
+	})
+
+	t.Run("CohortDrop refuses missing _meta, partial snapshot cleans up on retry, and _meta lock prevents collisions", func(t *testing.T) {
+		fx := newStoreFixture(t, Config{Mode: ModeGrants, Enforced: true})
+		cohortColl := fx.db.Db().Collection(defaultCohortCollName)
+		spacesColl := fx.db.Db().Collection(spacestatus.DefaultSpacesCollName)
+
+		// 1. CohortDrop on empty/missing _meta refuses with ErrCohortMetaMissing.
+		require.ErrorIs(t, fx.CohortDrop(ctx), ErrCohortMetaMissing)
+
+		// Non-cohort collection containing documents without _meta is protected from both CohortDrop and CohortSnapshot.
+		_, err := cohortColl.InsertOne(ctx, bson.D{{Key: "_id", Value: "precious.doc"}, {Key: "data", Value: "keep"}})
+		require.NoError(t, err)
+		require.ErrorIs(t, fx.CohortDrop(ctx), ErrCohortMetaMissing)
+		_, err = fx.CohortSnapshot(ctx)
+		require.ErrorContains(t, err, "without _meta sentinel")
+		n, err := cohortColl.CountDocuments(ctx, bson.D{{Key: "_id", Value: "precious.doc"}})
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), n)
+		require.NoError(t, cohortColl.Drop(ctx))
+
+		// 2. Partial unfrozen snapshot rows are cleaned on retry before freeze.
+		staleAccount := newAccountIdentity(t)
+		liveAccount := newAccountIdentity(t)
+		_, err = cohortColl.InsertMany(ctx, []any{
+			cohortMetaDoc{Id: cohortMetaId, Frozen: false, UpdatedAt: time.Now().UTC()},
+			cohortDoc{Identity: staleAccount, SpaceIds: []string{"sp.stale"}, CreatedAt: time.Now().UTC()},
+		})
+		require.NoError(t, err)
+		_, err = spacesColl.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "tech.live"},
+			{Key: "identity", Value: liveAccount},
+			{Key: "type", Value: spacestatus.SpaceTypeTech},
+			{Key: "status", Value: spacestatus.SpaceStatusCreated},
+		})
+		require.NoError(t, err)
+
+		snap, err := fx.CohortSnapshot(ctx)
+		require.NoError(t, err)
+		assert.False(t, snap.AlreadyFrozen)
+		assert.Equal(t, 1, snap.Accounts)
+		staleCount, err := cohortColl.CountDocuments(ctx, bson.D{{Key: "_id", Value: staleAccount}})
+		require.NoError(t, err)
+		assert.Zero(t, staleCount, "stale partial snapshot row must be cleaned before freeze")
+
+		// 3. Concurrent CohortGrant / CohortDrop collision is rejected while CohortGrant holds _meta lock.
+		sg := fx.SyncGrants.(*syncGrants)
+		inGrant := make(chan struct{})
+		releaseGrant := make(chan struct{})
+		sg.onCohortOp = func(op string) {
+			if op == cohortOpGrant {
+				close(inGrant)
+				<-releaseGrant
+			}
+		}
+
+		exp := uint64(time.Now().Add(24 * time.Hour).Unix())
+		grantErrCh := make(chan error, 1)
+		go func() {
+			_, gErr := fx.CohortGrant(ctx, exp)
+			grantErrCh <- gErr
+		}()
+
+		<-inGrant
+		sg.onCohortOp = nil
+
+		_, err = fx.CohortGrant(ctx, exp+3600)
+		require.ErrorIs(t, err, ErrCohortInProgress)
+		require.ErrorIs(t, fx.CohortDrop(ctx), ErrCohortInProgress)
+
+		close(releaseGrant)
+		require.NoError(t, <-grantErrCh)
+
+		// Once CohortGrant finishes and releases lock, CohortDrop succeeds.
+		require.NoError(t, fx.CohortDrop(ctx))
+	})
 }

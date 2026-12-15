@@ -49,8 +49,8 @@ type cachedReceipt struct {
 	invFlag    *atomic.Bool
 	networkId  string
 	raw        []byte
-	closeOnce  sync.Once
 	validUntil uint64
+	closeOnce  sync.Once
 	retryAfter uint32
 	granted    bool
 	fresh      atomic.Bool

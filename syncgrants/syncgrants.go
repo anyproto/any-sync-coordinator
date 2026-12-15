@@ -61,6 +61,7 @@ type SyncGrants interface {
 	CohortSnapshot(ctx context.Context) (res CohortSnapshotResult, err error)
 	CohortGrant(ctx context.Context, validUntil uint64) (applied int, err error)
 	CohortApply(ctx context.Context, validUntil uint64) (applied int, err error)
+	CohortReconcile(ctx context.Context) (res CohortReconcileResult, err error)
 	CohortDrop(ctx context.Context) error
 }
 
@@ -73,10 +74,6 @@ func New() SyncGrants {
 
 type configProvider interface {
 	GetSyncGrants() Config
-}
-
-type spaceStatusConfigProvider interface {
-	GetSpaceStatus() spacestatus.Config
 }
 
 type inboxConfigProvider interface {
@@ -101,6 +98,7 @@ type syncGrants struct {
 	spacesColl       *mongo.Collection
 	now              func() time.Time
 	onLoadReceipt    func()
+	onCohortOp       func(op string)
 	collName         string
 	cohortCollName   string
 	spacesCollName   string
@@ -141,9 +139,6 @@ func (s *syncGrants) Init(a *app.App) error {
 	s.collName = s.conf.EffectiveCollName()
 	s.cohortCollName = s.conf.EffectiveCohortCollName()
 	s.spacesCollName = spacestatus.DefaultSpacesCollName
-	if spCfg, ok := cfgComp.(spaceStatusConfigProvider); ok {
-		s.spacesCollName = spCfg.GetSpaceStatus().GetCollName()
-	}
 	if ss, err := app.GetComponent[spacestatus.SpaceStatus](a); err == nil && ss != nil {
 		ss.RegisterSpaceRemoveHook(s.removeSpaceTx)
 	}

@@ -130,6 +130,21 @@ func (mr *MockSyncGrantsMockRecorder) CohortGrant(ctx, validUntil any) *gomock.C
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CohortGrant", reflect.TypeOf((*MockSyncGrants)(nil).CohortGrant), ctx, validUntil)
 }
 
+// CohortReconcile mocks base method.
+func (m *MockSyncGrants) CohortReconcile(ctx context.Context) (syncgrants.CohortReconcileResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CohortReconcile", ctx)
+	ret0, _ := ret[0].(syncgrants.CohortReconcileResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CohortReconcile indicates an expected call of CohortReconcile.
+func (mr *MockSyncGrantsMockRecorder) CohortReconcile(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CohortReconcile", reflect.TypeOf((*MockSyncGrants)(nil).CohortReconcile), ctx)
+}
+
 // CohortSnapshot mocks base method.
 func (m *MockSyncGrants) CohortSnapshot(ctx context.Context) (syncgrants.CohortSnapshotResult, error) {
 	m.ctrl.T.Helper()
