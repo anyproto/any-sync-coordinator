@@ -67,8 +67,14 @@ type cohortMetaDoc struct {
 
 type cohortDoc struct {
 	CreatedAt time.Time `bson:"createdAt"`
+	GrantedAt time.Time `bson:"grantedAt,omitempty"`
 	Identity  string    `bson:"_id"`
 	SpaceIds  []string  `bson:"spaceIds"`
+	GrantSeq  int64     `bson:"grantSeq,omitempty"`
+}
+
+type cohortRawIdDoc struct {
+	Id any `bson:"_id"`
 }
 
 type spaceIdentityRow struct {
@@ -171,15 +177,7 @@ func (s *syncGrants) CohortSnapshot(ctx context.Context) (res CohortSnapshotResu
 	}
 
 	if needPartialClean {
-		if err = s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
-			if lockErr := s.refreshCohortLock(txCtx, token, false); lockErr != nil {
-				return lockErr
-			}
-			_, delErr := cohortColl.DeleteMany(txCtx, bson.D{
-				{Key: "_id", Value: bson.D{{Key: "$ne", Value: cohortMetaId}}},
-			})
-			return delErr
-		}); err != nil {
+		if err = s.cleanUnfrozenCohortBatches(ctx, token); err != nil {
 			return CohortSnapshotResult{}, err
 		}
 	}
@@ -551,6 +549,10 @@ func (s *syncGrants) CohortDrop(ctx context.Context) error {
 		s.onCohortOp(cohortOpDrop)
 	}
 
+	if err = s.verifyAndRefreshDropLock(ctx, token); err != nil {
+		return fmt.Errorf("refusing to drop %q: %w", s.cohortCollName, err)
+	}
+
 	if err = s.cohortCollection().Drop(ctx); err != nil {
 		s.releaseCohortLock(context.WithoutCancel(ctx), token)
 		return err
@@ -723,6 +725,94 @@ func (s *syncGrants) refreshCohortLock(ctx context.Context, token string, requir
 	return nil
 }
 
+func (s *syncGrants) verifyAndRefreshDropLock(ctx context.Context, token string) error {
+	now := s.now().UTC()
+	var updated cohortMetaDoc
+	err := s.cohortCollection().FindOneAndUpdate(
+		ctx,
+		bson.D{
+			{Key: "_id", Value: cohortMetaId},
+			{Key: "activeOp", Value: cohortOpDrop},
+			{Key: "lockOwner", Value: token},
+			{Key: "lockExpiresAt", Value: bson.D{{Key: "$gt", Value: now}}},
+		},
+		bson.D{{Key: "$set", Value: bson.D{
+			{Key: "lockExpiresAt", Value: now.Add(cohortLockTTL)},
+			{Key: "updatedAt", Value: now},
+		}}},
+		options.FindOneAndUpdate().SetReturnDocument(options.After),
+	).Decode(&updated)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		s.releaseCohortLock(context.WithoutCancel(ctx), token)
+		_, latestExists, readErr := s.readCohortMeta(ctx)
+		if readErr != nil {
+			return readErr
+		}
+		if !latestExists {
+			return ErrCohortMetaMissing
+		}
+		return ErrCohortInProgress
+	}
+	return err
+}
+
+func (s *syncGrants) cleanUnfrozenCohortBatches(ctx context.Context, token string) error {
+	cohortColl := s.cohortCollection()
+	ids := make([]any, 0, MaxBatchEntries)
+	for {
+		ids = ids[:0]
+		cur, err := cohortColl.Find(
+			ctx,
+			bson.D{{Key: "_id", Value: bson.D{{Key: "$ne", Value: cohortMetaId}}}},
+			options.Find().
+				SetProjection(bson.D{{Key: "_id", Value: 1}}).
+				SetLimit(int64(MaxBatchEntries)),
+		)
+		if err != nil {
+			return err
+		}
+		for cur.Next(ctx) {
+			var doc cohortRawIdDoc
+			if decErr := cur.Decode(&doc); decErr != nil {
+				_ = cur.Close(ctx)
+				return decErr
+			}
+			if doc.Id != nil && doc.Id != cohortMetaId {
+				ids = append(ids, doc.Id)
+			}
+		}
+		curErr := cur.Err()
+		_ = cur.Close(ctx)
+		if curErr != nil {
+			return curErr
+		}
+
+		var deleted int64
+		if err = s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
+			deleted = 0
+			if lockErr := s.refreshCohortLock(txCtx, token, false); lockErr != nil {
+				return lockErr
+			}
+			if len(ids) == 0 {
+				return nil
+			}
+			delRes, delErr := cohortColl.DeleteMany(txCtx, bson.D{
+				{Key: "_id", Value: bson.D{{Key: "$in", Value: ids}}},
+			})
+			if delErr != nil {
+				return delErr
+			}
+			deleted = delRes.DeletedCount
+			return nil
+		}); err != nil {
+			return err
+		}
+		if len(ids) < MaxBatchEntries || deleted == 0 {
+			return nil
+		}
+	}
+}
+
 func (s *syncGrants) releaseCohortLock(ctx context.Context, token string) {
 	now := s.now().UTC()
 	_, _ = s.cohortCollection().UpdateOne(
@@ -882,6 +972,9 @@ func (s *syncGrants) applyCohortChunk(ctx context.Context, identities []string, 
 	if err != nil {
 		return 0, err
 	}
+	if s.onApplyCohortChunk != nil {
+		s.onApplyCohortChunk()
+	}
 	liveIds := make([]string, 0, len(identities))
 	for _, id := range identities {
 		_, inCohort := surviving[id]
@@ -896,6 +989,23 @@ func (s *syncGrants) applyCohortChunk(ctx context.Context, identities []string, 
 	}
 	if len(liveIds) == 0 {
 		return 0, nil
+	}
+
+	touchNow := s.now().UTC()
+	touchRes, err := s.cohortCollection().UpdateMany(
+		ctx,
+		bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: liveIds}}}},
+		bson.D{
+			{Key: "$set", Value: bson.D{{Key: "grantedAt", Value: touchNow}}},
+			{Key: "$inc", Value: bson.D{{Key: "grantSeq", Value: int64(1)}}},
+		},
+	)
+	if err != nil {
+		return 0, err
+	}
+	if int(touchRes.ModifiedCount) != len(liveIds) {
+		return 0, fmt.Errorf("concurrent cohort modification during grant chunk: modified=%d expected=%d",
+			touchRes.ModifiedCount, len(liveIds))
 	}
 
 	existing, err := s.findExistingTransitionRows(ctx, liveIds)

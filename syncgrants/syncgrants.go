@@ -100,8 +100,9 @@ type syncGrants struct {
 	signSem          chan struct{}
 	spacesColl       *mongo.Collection
 	now              func() time.Time
-	onLoadReceipt    func()
-	onCohortOp       func(op string)
+	onLoadReceipt        func()
+	onCohortOp           func(op string)
+	onApplyCohortChunk   func()
 	collName         string
 	cohortCollName   string
 	spacesCollName   string

@@ -712,4 +712,182 @@ func TestCohort_DeletedBetweenFreezeAndGrantReconcileAndMetaCoordination(t *test
 		require.Len(t, expiredRows, 1)
 		assert.Equal(t, uint64(1), expiredRows[0].Revision, "already-expired transition row must be skipped untouched")
 	})
+
+	t.Run("concurrent removeSpaceTx conflicts with CohortGrant chunk tx so deleted account never keeps transition grant", func(t *testing.T) {
+		baseUnix := int64(1800000000)
+		fx := newStoreFixture(t, Config{Mode: ModeGrants, Enforced: true})
+		sg := fx.SyncGrants.(*syncGrants)
+		// Keep clock frozen to also verify $inc grantSeq produces a real WiredTiger document mutation.
+		sg.now = func() time.Time { return time.Unix(baseUnix, 0).UTC() }
+
+		spacesColl := fx.db.Db().Collection(spacestatus.DefaultSpacesCollName)
+		alice := newAccountIdentity(t)
+		bob := newAccountIdentity(t)
+		_, err := spacesColl.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "tech.alice"}, {Key: "identity", Value: alice}, {Key: "type", Value: spacestatus.SpaceTypeTech}, {Key: "status", Value: spacestatus.SpaceStatusCreated}},
+			bson.D{{Key: "_id", Value: "tech.bob"}, {Key: "identity", Value: bob}, {Key: "type", Value: spacestatus.SpaceTypeTech}, {Key: "status", Value: spacestatus.SpaceStatusCreated}},
+		})
+		require.NoError(t, err)
+
+		snap, err := fx.CohortSnapshot(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 2, snap.Accounts)
+
+		inChunk := make(chan struct{})
+		releaseChunk := make(chan struct{})
+		var chunkAttempts atomic.Int32
+		sg.onApplyCohortChunk = func() {
+			if chunkAttempts.Add(1) == 1 {
+				close(inChunk)
+				<-releaseChunk
+			}
+		}
+
+		exp := uint64(baseUnix + 86400)
+		type grantOut struct {
+			err     error
+			applied int
+		}
+		grantResCh := make(chan grantOut, 1)
+		go func() {
+			n, gErr := fx.CohortGrant(ctx, exp, false)
+			grantResCh <- grantOut{applied: n, err: gErr}
+		}()
+
+		// Wait until CohortGrant chunk tx has already read alice and bob as alive in its snapshot.
+		<-inChunk
+
+		// Concurrently delete alice's tech space and remove alice from cohortColl inside db.Tx before CohortGrant writes.
+		require.NoError(t, fx.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
+			if _, updErr := spacesColl.UpdateOne(
+				txCtx,
+				bson.D{{Key: "_id", Value: "tech.alice"}},
+				bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: spacestatus.SpaceStatusDeleted}}}},
+			); updErr != nil {
+				return updErr
+			}
+			return sg.removeSpaceTx(txCtx, "tech.alice")
+		}))
+
+		// Unblock CohortGrant: touching cohortColl[alice] triggers WriteConflict -> WithTransaction retries chunk tx
+		// on a fresh snapshot where alice is gone, granting only bob!
+		close(releaseChunk)
+		out := <-grantResCh
+		sg.onApplyCohortChunk = nil
+		require.NoError(t, out.err)
+		assert.Equal(t, 1, out.applied)
+		assert.GreaterOrEqual(t, chunkAttempts.Load(), int32(2), "grant chunk tx must retry on WriteConflict")
+
+		aliceRows, err := fx.Get(ctx, alice)
+		require.NoError(t, err)
+		assert.Empty(t, aliceRows, "concurrently deleted alice must not receive a transition grant")
+		require.ErrorIs(t, fx.CheckWrite(ctx, alice, "any.space", OpSpaceMakeShareable), auth.ErrGrantRequired)
+		require.NoError(t, fx.CheckWrite(ctx, bob, "any.space", OpSpaceMakeShareable))
+	})
+
+	t.Run("batched unfrozen snapshot cleanup >1000 rows and stalled CohortDrop re-checks _meta lock before Drop", func(t *testing.T) {
+		baseUnix := int64(1800000000)
+		var nowUnix atomic.Int64
+		nowUnix.Store(baseUnix)
+
+		fx := newStoreFixture(t, Config{Mode: ModeGrants, Enforced: true})
+		sg := fx.SyncGrants.(*syncGrants)
+		sg.now = func() time.Time { return time.Unix(nowUnix.Load(), 0).UTC() }
+
+		cohortColl := fx.db.Db().Collection(defaultCohortCollName)
+		spacesColl := fx.db.Db().Collection(spacestatus.DefaultSpacesCollName)
+
+		// 1. Seed unfrozen _meta + 1,250 partial rows (> MaxBatchEntries = 1,000) and 1 live tech space.
+		partialDocs := make([]any, 0, 1251)
+		partialDocs = append(partialDocs, cohortMetaDoc{
+			Id:        cohortMetaId,
+			Frozen:    false,
+			UpdatedAt: sg.now(),
+		})
+		for i := range 1250 {
+			partialDocs = append(partialDocs, cohortDoc{
+				Identity:  fmt.Sprintf("partial.account.%04d", i),
+				SpaceIds:  []string{fmt.Sprintf("sp.partial.%04d", i)},
+				CreatedAt: sg.now(),
+			})
+		}
+		_, err := cohortColl.InsertMany(ctx, partialDocs)
+		require.NoError(t, err)
+
+		liveAccount := newAccountIdentity(t)
+		_, err = spacesColl.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "tech.live.1"},
+			{Key: "identity", Value: liveAccount},
+			{Key: "type", Value: spacestatus.SpaceTypeTech},
+			{Key: "status", Value: spacestatus.SpaceStatusCreated},
+		})
+		require.NoError(t, err)
+
+		snap, err := fx.CohortSnapshot(ctx)
+		require.NoError(t, err)
+		assert.False(t, snap.AlreadyFrozen)
+		assert.Equal(t, 1, snap.Accounts)
+
+		partialLeft, err := cohortColl.CountDocuments(ctx, bson.D{
+			{Key: "_id", Value: bson.D{{Key: "$nin", Value: bson.A{cohortMetaId, liveAccount}}}},
+		})
+		require.NoError(t, err)
+		assert.Zero(t, partialLeft, "all 1,250 partial unfrozen rows must be deleted across <=1,000-row batches")
+
+		// 2. Stalled CohortDrop Run A pauses after acquiring drop lock; clock advances 16m; Run B drops and creates a new snapshot.
+		inDropA := make(chan struct{})
+		releaseDropA := make(chan struct{})
+		var dropCalls atomic.Int32
+		sg.onCohortOp = func(op string) {
+			if op == cohortOpDrop && dropCalls.Add(1) == 1 {
+				close(inDropA)
+				<-releaseDropA
+			}
+		}
+
+		dropAErr := make(chan error, 1)
+		go func() {
+			dropAErr <- fx.CohortDrop(ctx)
+		}()
+		<-inDropA
+
+		nowUnix.Add(16 * 60)
+		require.NoError(t, fx.CohortDrop(ctx))
+		newSnap, err := fx.CohortSnapshot(ctx)
+		require.NoError(t, err)
+		assert.False(t, newSnap.AlreadyFrozen)
+		assert.Equal(t, 1, newSnap.Accounts)
+
+		// Unblock stalled CohortDrop Run A: verifyAndRefreshDropLock rejects and leaves the newer snapshot intact!
+		close(releaseDropA)
+		require.ErrorIs(t, <-dropAErr, ErrCohortInProgress)
+		sg.onCohortOp = nil
+
+		survivingCount, err := cohortColl.CountDocuments(ctx, bson.D{{Key: "_id", Value: liveAccount}})
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), survivingCount, "stalled CohortDrop must not drop newer snapshot")
+
+		// 3. Stalled CohortDrop with expired lease also refuses even when no newer op replaced _meta yet.
+		inDropC := make(chan struct{})
+		releaseDropC := make(chan struct{})
+		sg.onCohortOp = func(op string) {
+			if op == cohortOpDrop {
+				close(inDropC)
+				<-releaseDropC
+			}
+		}
+		dropCErr := make(chan error, 1)
+		go func() {
+			dropCErr <- fx.CohortDrop(ctx)
+		}()
+		<-inDropC
+		nowUnix.Add(16 * 60)
+		close(releaseDropC)
+		require.ErrorIs(t, <-dropCErr, ErrCohortInProgress)
+		sg.onCohortOp = nil
+
+		survivingCount, err = cohortColl.CountDocuments(ctx, bson.D{{Key: "_id", Value: liveAccount}})
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), survivingCount)
+	})
 }
