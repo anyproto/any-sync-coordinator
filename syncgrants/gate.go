@@ -3,6 +3,7 @@ package syncgrants
 import (
 	"context"
 	"slices"
+	"time"
 
 	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/auth/authproto"
@@ -17,6 +18,8 @@ const (
 	OpAclAddRecord = "aclAddRecord"
 	// OpAclUploadInvite identifies the AclUploadInvite coordinator write gate.
 	OpAclUploadInvite = "aclUploadInvite"
+
+	defaultObserveLookupTimeout = 2 * time.Second
 )
 
 func (s *syncGrants) CheckWrite(ctx context.Context, identity, spaceId, op string) error {
@@ -26,8 +29,20 @@ func (s *syncGrants) CheckWrite(ctx context.Context, identity, spaceId, op strin
 	var allowed bool
 	if identity != "" {
 		now := uint64(max(0, s.now().Unix()))
+		lookupCtx := ctx
+		var cancel context.CancelFunc
+		if !s.conf.Enforced {
+			timeout := s.observeLookupTimeout
+			if timeout <= 0 {
+				timeout = defaultObserveLookupTimeout
+			}
+			lookupCtx, cancel = context.WithTimeout(ctx, timeout)
+		}
 		var err error
-		allowed, err = s.hasSyncWriteGrant(ctx, identity, spaceId, now)
+		allowed, err = s.hasSyncWriteGrant(lookupCtx, identity, spaceId, now)
+		if cancel != nil {
+			cancel()
+		}
 		if err != nil {
 			s.checkErrorsTotal.WithLabelValues(op).Inc()
 			if !s.conf.Enforced {

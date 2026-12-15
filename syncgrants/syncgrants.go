@@ -97,11 +97,12 @@ type syncGrants struct {
 	collName         string
 	conf             Config
 	invMu            sync.Mutex
-	maxReceiptPeriod time.Duration
-	emptyRetryAfter  time.Duration
-	receiptCacheTTL  time.Duration
-	receiptRate      rate.Limit
-	receiptBurst     int
+	maxReceiptPeriod     time.Duration
+	emptyRetryAfter      time.Duration
+	receiptCacheTTL      time.Duration
+	observeLookupTimeout time.Duration
+	receiptRate          rate.Limit
+	receiptBurst         int
 }
 
 func (s *syncGrants) Name() string {
@@ -133,6 +134,7 @@ func (s *syncGrants) Init(a *app.App) error {
 	s.maxReceiptPeriod = s.conf.EffectiveMaxReceiptPeriod()
 	s.emptyRetryAfter = s.conf.EffectiveEmptyRetryAfter()
 	s.receiptCacheTTL = s.conf.EffectiveReceiptCacheTTL()
+	s.observeLookupTimeout = defaultObserveLookupTimeout
 	s.receiptRate = rate.Limit(s.conf.EffectiveReceiptRate())
 	s.receiptBurst = s.conf.EffectiveReceiptBurst()
 	s.signSem = make(chan struct{}, s.conf.EffectiveMaxSignConcurrency())

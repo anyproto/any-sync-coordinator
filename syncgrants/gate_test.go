@@ -2,6 +2,7 @@ package syncgrants
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -12,6 +13,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 func TestCheckWrite(t *testing.T) {
@@ -147,5 +150,44 @@ func TestCheckWrite(t *testing.T) {
 		corruptDoc(t, fxEnforced, alice)
 		require.Error(t, fxEnforced.CheckWrite(ctx, alice, "space.1", OpAclAddRecord))
 		assert.Equal(t, 1.0, readCounterValue(t, fxEnforced.metric.Registry(), "coordinator_sync_grants_check_errors_total", map[string]string{"op": OpAclAddRecord}))
+
+		// Unreachable/hanging Mongo in observe mode bounds lookup via 2s timeout (overridden to 50ms in test) and fails open.
+		fxHung := newStoreFixture(t, Config{Mode: ModeGrants, Enforced: false})
+		sgHung := fxHung.SyncGrants.(*syncGrants)
+		assert.Equal(t, 2*time.Second, sgHung.observeLookupTimeout)
+		sgHung.observeLookupTimeout = 50 * time.Millisecond
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		stopLn := make(chan struct{})
+		t.Cleanup(func() {
+			close(stopLn)
+			_ = ln.Close()
+		})
+		go func() {
+			for {
+				conn, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					<-stopLn
+					_ = c.Close()
+				}(conn)
+			}
+		}()
+
+		hungClient, err := mongo.Connect(ctx, options.Client().ApplyURI("mongodb://"+ln.Addr().String()).SetDirect(true))
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = hungClient.Disconnect(ctx)
+		})
+		sgHung.coll = hungClient.Database("hung_db").Collection(fxHung.Config().EffectiveCollName())
+
+		start := time.Now()
+		require.NoError(t, fxHung.CheckWrite(ctx, alice, "", OpAclUploadInvite))
+		assert.Less(t, time.Since(start), time.Second)
+		assert.Equal(t, 1.0, readCounterValue(t, fxHung.metric.Registry(), "coordinator_sync_grants_check_errors_total", map[string]string{"op": OpAclUploadInvite}))
+		assert.Zero(t, readCounterValue(t, fxHung.metric.Registry(), "coordinator_sync_grants_would_deny_total", map[string]string{"op": OpAclUploadInvite}))
 	})
 }
