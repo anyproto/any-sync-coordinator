@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/ahmetb/govvv v0.3.0
-	github.com/anyproto/any-sync v0.13.13-0.20261215151410-8c174e0669d7
+	github.com/anyproto/any-sync v0.13.13-0.20261215165929-e2b458f50075
 	github.com/anyproto/go-chash v0.1.0
 	github.com/gogo/protobuf v1.3.2
 	github.com/ipfs/go-cid v0.6.2
