@@ -425,7 +425,7 @@ func TestIssueReceipt_NonBlockingInvalidationIdempotentRetryAndCancel(t *testing
 	fx := newStoreFixture(t, Config{
 		Mode:               ModeGrants,
 		Enforced:           true,
-		MaxReceiptPeriod:   10 * time.Second,
+		MaxReceiptPeriod:   20 * time.Second,
 		ReceiptCacheTTL:    45 * time.Second,
 		ReceiptRate:        1000,
 		ReceiptBurst:       1000,
@@ -433,7 +433,7 @@ func TestIssueReceipt_NonBlockingInvalidationIdempotentRetryAndCancel(t *testing
 	})
 	sg := fx.SyncGrants.(*syncGrants)
 	sg.now = func() time.Time { return time.Unix(nowUnix.Load(), 0).UTC() }
-	assert.Equal(t, 10*time.Second, sg.receiptCacheTTL)
+	assert.Equal(t, 5*time.Second, sg.receiptCacheTTL)
 
 	netKey, netPub := newKeyPair(t)
 	_, accPub := newKeyPair(t)
@@ -495,15 +495,15 @@ func TestIssueReceipt_NonBlockingInvalidationIdempotentRetryAndCancel(t *testing
 	assert.Equal(t, int32(2), loadCalls.Load(), "stale post-Mongo load must be discarded and reloaded once")
 	sg.onLoadReceipt = nil
 
-	//Subsequent IssueReceipt sees the post-Set granted receipt (capped to 10s maxReceiptPeriod).
+	// Subsequent IssueReceipt sees the post-Set granted receipt (capped to 20s maxReceiptPeriod, 5s cache TTL).
 	rGranted, err := fx.IssueReceipt(ctx, netKey, accPub)
 	require.NoError(t, err)
 	pGranted, err := auth.VerifyReceipt(netPub.Network(), rGranted.Receipt)
 	require.NoError(t, err)
 	require.Len(t, pGranted.Grants, 1)
-	assert.Equal(t, uint64(baseUnix+10), pGranted.ValidUntil)
+	assert.Equal(t, uint64(baseUnix+20), pGranted.ValidUntil)
 
-	// 2. Equal-revision idempotent Applied retry also invalidates any cached receipt.
+	// 2. Equal-revision idempotent Applied retry within the 5s cache TTL also invalidates any cached receipt.
 	nowUnix.Store(baseUnix + 3)
 	res, err := fx.Set(ctx, []*coordinatorproto.AccountGrantsEntry{{
 		Identity: id,
@@ -520,7 +520,7 @@ func TestIssueReceipt_NonBlockingInvalidationIdempotentRetryAndCancel(t *testing
 	pReissued, err := auth.VerifyReceipt(netPub.Network(), rReissued.Receipt)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(baseUnix+3), pReissued.IssuedAt)
-	assert.Equal(t, uint64(baseUnix+13), pReissued.ValidUntil)
+	assert.Equal(t, uint64(baseUnix+23), pReissued.ValidUntil)
 
 	// 3. Caller cancellation aborts a load waiting on signSem without retaining stale state.
 	_, otherPub := newKeyPair(t)

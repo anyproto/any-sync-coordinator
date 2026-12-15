@@ -167,13 +167,14 @@ func (c Config) EffectiveEmptyRetryAfter() time.Duration {
 	return c.EmptyRetryAfter
 }
 
-// EffectiveReceiptCacheTTL returns the per-account receipt cache TTL capped at min(1m, maxReceiptPeriod), defaulting to 30s.
+// EffectiveReceiptCacheTTL returns the per-account receipt cache TTL capped at min(1m, max(1s, maxReceiptPeriod/4)), defaulting to 30s.
 func (c Config) EffectiveReceiptCacheTTL() time.Duration {
 	ttl := c.ReceiptCacheTTL
 	if ttl == 0 {
 		ttl = defaultReceiptCacheTTL
 	}
-	return min(ttl, maxReceiptCacheTTL, c.EffectiveMaxReceiptPeriod())
+	periodCap := max(time.Second, c.EffectiveMaxReceiptPeriod()/4)
+	return min(ttl, maxReceiptCacheTTL, periodCap)
 }
 
 // EffectiveLimiterTTL returns the per-account rate limiter cache TTL, at least max(2m, refillDuration) and capped at 24h.
