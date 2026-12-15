@@ -449,9 +449,8 @@ func (s *syncGrants) mergedGrantsFitReceipt(accountBytes []byte, otherGrants, en
 		return true
 	}
 	nowUnix := uint64(max(0, now.Unix()))
-	maxValidUntil := nowUnix + uint64(s.conf.EffectiveMaxReceiptPeriod()/time.Second)
 	combined := slices.Concat(otherGrants, entryGrants)
-	merged := auth.MergeGrants(combined, nowUnix, maxValidUntil)
+	merged := auth.MergeGrants(combined, nowUnix, math.MaxUint64)
 	if len(merged) == 0 {
 		return true
 	}
