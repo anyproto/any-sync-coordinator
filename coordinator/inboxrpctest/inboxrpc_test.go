@@ -24,6 +24,7 @@ import (
 	"github.com/anyproto/any-sync-coordinator/spacestatus"
 	"github.com/anyproto/any-sync-coordinator/spacestatus/mock_spacestatus"
 	"github.com/anyproto/any-sync-coordinator/subscribe"
+	"github.com/anyproto/any-sync-coordinator/syncgrants"
 	"github.com/anyproto/any-sync/acl"
 	"github.com/anyproto/any-sync/acl/mock_acl"
 	"github.com/anyproto/any-sync/app"
@@ -142,7 +143,8 @@ func newFixtureServer(t *testing.T, nodeConf *mockNodeConf, account *accounttest
 		Register(fxS.fileUsage).
 		Register(fxS.subscribe).
 		Register(fxS.inbox).
-		Register(invitestore.New())
+		Register(invitestore.New()).
+		Register(syncgrants.New())
 
 	require.NoError(t, fxS.a.Start(ctx))
 
