@@ -227,6 +227,10 @@ func TestConfigValidationAndMetrics(t *testing.T) {
 				cfg:  Config{ReceiptCacheTTL: -time.Second},
 			},
 			{
+				name: "sub-second receiptCacheTTL",
+				cfg:  Config{ReceiptCacheTTL: 500 * time.Millisecond},
+			},
+			{
 				name: "reserved source admin in providers",
 				cfg: Config{
 					Providers: []ProviderConfig{{PeerIds: []string{"peer1"}, Sources: []string{SourceAdmin}}},
@@ -312,6 +316,20 @@ func TestConfigValidationAndMetrics(t *testing.T) {
 		var emptyCfg Config
 		require.NoError(t, yaml.Unmarshal([]byte("null\n"), &emptyCfg))
 		require.NoError(t, emptyCfg.Validate())
+
+		oversizedSpaces := make([]string, 110)
+		for i := range oversizedSpaces {
+			oversizedSpaces[i] = fmt.Sprintf("bafyreib2rxk3rybk3aobmv5cjuql3bm2twh4jo5uxgf5kpqcsgz7soitae.%012d", i)
+		}
+		oversizedDefault := Config{
+			Mode: ModeGrants,
+			DefaultGrant: &DefaultGrantConfig{
+				AllSpaces:   false,
+				Spaces:      oversizedSpaces,
+				ValidPeriod: time.Hour,
+			},
+		}
+		require.ErrorContains(t, oversizedDefault.Validate(), "receipt size exceeds")
 
 		for _, rawYAML := range []string{
 			"unknownKey: 1\n",
@@ -588,4 +606,73 @@ func TestSetConcurrentRaces(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	assert.Equal(t, uint64(8), rows[0].Revision)
+}
+
+func TestSet_MaxReceiptSizeGuard(t *testing.T) {
+	ctx := context.Background()
+	fx := newStoreFixture(t, Config{Mode: ModeGrants})
+	alice := newAccountIdentity(t)
+	exp := uint64(time.Now().Add(2 * time.Hour).Unix())
+
+	makeSpaces := func(prefix string, n int) []string {
+		out := make([]string, n)
+		for i := range n {
+			out[i] = fmt.Sprintf("bafyreib2rxk3rybk3aobmv5cjuql3bm2twh4jo5uxgf5kpqcsgz7soitae.%s.%08d", prefix, i)
+		}
+		return out
+	}
+
+	// 1. Single entry whose space list exceeds auth.MaxReceiptSize is rejected as GrantsInvalid.
+	res, err := fx.Set(ctx, []*coordinatorproto.AccountGrantsEntry{{
+		Identity: alice,
+		Source:   SourcePP,
+		Revision: 1,
+		Grants:   []*authproto.Grant{spacesGrant(exp, makeSpaces("single", 110))},
+	}})
+	require.NoError(t, err)
+	require.Len(t, res, 1)
+	assert.Equal(t, coordinatorproto.AccountGrantsStatus_GrantsInvalid, res[0].Status)
+
+	// 2. First source with 60 spaces fits cleanly.
+	res, err = fx.Set(ctx, []*coordinatorproto.AccountGrantsEntry{{
+		Identity: alice,
+		Source:   SourceAdmin,
+		Revision: 1,
+		Grants:   []*authproto.Grant{spacesGrant(exp, makeSpaces("admin", 60))},
+	}})
+	require.NoError(t, err)
+	require.Len(t, res, 1)
+	assert.Equal(t, coordinatorproto.AccountGrantsStatus_GrantsApplied, res[0].Status)
+
+	// 3. Second source adding 60 distinct spaces would push merged receipt > auth.MaxReceiptSize -> rejected as GrantsInvalid.
+	res, err = fx.Set(ctx, []*coordinatorproto.AccountGrantsEntry{{
+		Identity: alice,
+		Source:   SourcePP,
+		Revision: 1,
+		Grants:   []*authproto.Grant{spacesGrant(exp, makeSpaces("pp", 60))},
+	}})
+	require.NoError(t, err)
+	require.Len(t, res, 1)
+	assert.Equal(t, coordinatorproto.AccountGrantsStatus_GrantsInvalid, res[0].Status)
+
+	// 4. Second source with 30 spaces fits together with admin's 60 spaces (90 spaces total <= 106), and tombstoning always succeeds.
+	res, err = fx.Set(ctx, []*coordinatorproto.AccountGrantsEntry{{
+		Identity: alice,
+		Source:   SourcePP,
+		Revision: 1,
+		Grants:   []*authproto.Grant{spacesGrant(exp, makeSpaces("pp", 30))},
+	}})
+	require.NoError(t, err)
+	require.Len(t, res, 1)
+	assert.Equal(t, coordinatorproto.AccountGrantsStatus_GrantsApplied, res[0].Status)
+
+	res, err = fx.Set(ctx, []*coordinatorproto.AccountGrantsEntry{{
+		Identity: alice,
+		Source:   SourcePP,
+		Revision: 2,
+		Grants:   nil,
+	}})
+	require.NoError(t, err)
+	require.Len(t, res, 1)
+	assert.Equal(t, coordinatorproto.AccountGrantsStatus_GrantsApplied, res[0].Status)
 }
