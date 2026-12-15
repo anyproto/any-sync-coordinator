@@ -653,11 +653,11 @@ func entryFitsReceiptSize(accountBytes []byte, grants []*authproto.Grant) bool {
 	}
 	normalized := make([]*authproto.Grant, len(grants))
 	for i, g := range grants {
-		cp := *g
-		if cp.ValidUntil == 0 {
-			cp.ValidUntil = 1
+		normalized[i] = &authproto.Grant{
+			Perms:      g.Perms,
+			ValidUntil: max(g.ValidUntil, 1),
+			Scope:      g.Scope,
 		}
-		normalized[i] = &cp
 	}
 	merged := auth.MergeGrants(normalized, 0, math.MaxUint64)
 	var maxValidUntil uint64
