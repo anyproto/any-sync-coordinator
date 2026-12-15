@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
@@ -22,6 +25,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 	"go.uber.org/zap"
+	"golang.org/x/time/rate"
 
 	"github.com/anyproto/any-sync-coordinator/db"
 	"github.com/anyproto/any-sync-coordinator/inbox"
@@ -44,7 +48,7 @@ type StoredGrants struct {
 	Revision  uint64
 }
 
-// SyncGrants manages stored account sync grants and source authorization.
+// SyncGrants manages stored account sync grants, source authorization, and sync receipt issuance.
 type SyncGrants interface {
 	app.ComponentRunnable
 	Config() Config
@@ -53,6 +57,7 @@ type SyncGrants interface {
 	Set(ctx context.Context, entries []*coordinatorproto.AccountGrantsEntry) (results []*coordinatorproto.AccountGrantsResult, err error)
 	Get(ctx context.Context, identity string) (rows []StoredGrants, err error)
 	StoredRevision(ctx context.Context, identity, source string) (revision uint64, err error)
+	IssueReceipt(ctx context.Context, networkKey crypto.PrivKey, accountPubKey crypto.PubKey) (resp *coordinatorproto.GetSyncReceiptResponse, err error)
 }
 
 // New creates a new SyncGrants component.
@@ -71,16 +76,28 @@ type inboxConfigProvider interface {
 }
 
 type syncGrants struct {
-	db              db.Database
-	metric          metric.Metric
-	coll            *mongo.Collection
-	modeGauge       *prometheus.GaugeVec
-	enforcedGauge   prometheus.Gauge
-	providerSources map[string][]string
-	now             func() time.Time
-	collName        string
-	mode            string
-	conf            Config
+	enforcedGauge    prometheus.Gauge
+	metric           metric.Metric
+	receiptCache     ocache.OCache
+	limiterCache     ocache.OCache
+	db               db.Database
+	providerSources  map[string][]string
+	receiptFlags     map[string][]*atomic.Bool
+	modeGauge        *prometheus.GaugeVec
+	receiptsTotal    *prometheus.CounterVec
+	coll             *mongo.Collection
+	signSem          chan struct{}
+	now              func() time.Time
+	onLoadReceipt    func()
+	mode             string
+	collName         string
+	conf             Config
+	invMu            sync.Mutex
+	maxReceiptPeriod time.Duration
+	emptyRetryAfter  time.Duration
+	receiptCacheTTL  time.Duration
+	receiptRate      rate.Limit
+	receiptBurst     int
 }
 
 func (s *syncGrants) Name() string {
@@ -109,6 +126,31 @@ func (s *syncGrants) Init(a *app.App) error {
 	}
 	s.collName = s.conf.EffectiveCollName()
 	s.mode = s.conf.EffectiveMode()
+	s.maxReceiptPeriod = s.conf.EffectiveMaxReceiptPeriod()
+	s.emptyRetryAfter = s.conf.EffectiveEmptyRetryAfter()
+	s.receiptCacheTTL = s.conf.EffectiveReceiptCacheTTL()
+	s.receiptRate = rate.Limit(s.conf.EffectiveReceiptRate())
+	s.receiptBurst = s.conf.EffectiveReceiptBurst()
+	s.signSem = make(chan struct{}, s.conf.EffectiveMaxSignConcurrency())
+	s.receiptFlags = make(map[string][]*atomic.Bool)
+
+	gcPeriod := max(time.Second, s.receiptCacheTTL/2)
+	s.receiptCache = ocache.New(
+		s.loadReceipt,
+		ocache.WithTTL(s.receiptCacheTTL),
+		ocache.WithGCPeriod(gcPeriod),
+	)
+	limiterTTL := s.conf.EffectiveLimiterTTL()
+	s.limiterCache = ocache.New(
+		func(_ context.Context, _ string) (ocache.Object, error) {
+			return &accountLimiter{
+				lim: rate.NewLimiter(s.receiptRate, s.receiptBurst),
+			}, nil
+		},
+		ocache.WithTTL(limiterTTL),
+		ocache.WithGCPeriod(30*time.Second),
+	)
+
 	if s.db.Db() != nil {
 		s.coll = s.db.Db().Collection(s.collName)
 	}
@@ -135,6 +177,12 @@ func (s *syncGrants) Init(a *app.App) error {
 		Name:      "enforced",
 		Help:      "Whether sync grants enforcement is enabled (1 when enforced, 0 otherwise).",
 	})
+	s.receiptsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "coordinator",
+		Subsystem: "sync_grants",
+		Name:      "receipts_total",
+		Help:      "Sync receipt requests processed by status.",
+	}, []string{"status"})
 	s.modeGauge.WithLabelValues(ModeOpen).Set(boolGauge(s.mode == ModeOpen))
 	s.modeGauge.WithLabelValues(ModeGrants).Set(boolGauge(s.mode == ModeGrants))
 	s.enforcedGauge.Set(boolGauge(s.conf.Enforced))
@@ -163,14 +211,25 @@ func (s *syncGrants) Run(ctx context.Context) error {
 	}
 	if s.metric != nil {
 		if registry := s.metric.Registry(); registry != nil {
-			registry.MustRegister(s.modeGauge, s.enforcedGauge)
+			registry.MustRegister(s.modeGauge, s.enforcedGauge, s.receiptsTotal)
 		}
 	}
 	return nil
 }
 
 func (s *syncGrants) Close(_ context.Context) error {
-	return nil
+	var err error
+	if s.receiptCache != nil {
+		if closeErr := s.receiptCache.Close(); closeErr != nil && !errors.Is(closeErr, ocache.ErrClosed) {
+			err = errors.Join(err, closeErr)
+		}
+	}
+	if s.limiterCache != nil {
+		if closeErr := s.limiterCache.Close(); closeErr != nil && !errors.Is(closeErr, ocache.ErrClosed) {
+			err = errors.Join(err, closeErr)
+		}
+	}
+	return err
 }
 
 func (s *syncGrants) Config() Config {
@@ -373,6 +432,7 @@ func (s *syncGrants) applyEntry(ctx context.Context, entry *coordinatorproto.Acc
 			}
 			_, insErr := coll.InsertOne(ctx, doc)
 			if insErr == nil {
+				s.invalidateReceipt(entry.Identity)
 				return &coordinatorproto.AccountGrantsResult{
 					Status:         coordinatorproto.AccountGrantsStatus_GrantsApplied,
 					StoredRevision: entry.Revision,
@@ -395,6 +455,7 @@ func (s *syncGrants) applyEntry(ctx context.Context, entry *coordinatorproto.Acc
 			status := coordinatorproto.AccountGrantsStatus_GrantsConflict
 			if grantsEqual(state.stored.toProtoGrants(), entry.Grants) {
 				status = coordinatorproto.AccountGrantsStatus_GrantsApplied
+				s.invalidateReceipt(entry.Identity)
 			}
 			return &coordinatorproto.AccountGrantsResult{
 				Status:         status,
@@ -421,6 +482,7 @@ func (s *syncGrants) applyEntry(ctx context.Context, entry *coordinatorproto.Acc
 			return nil, updErr
 		}
 		if updRes.MatchedCount == 1 {
+			s.invalidateReceipt(entry.Identity)
 			return &coordinatorproto.AccountGrantsResult{
 				Status:         coordinatorproto.AccountGrantsStatus_GrantsApplied,
 				StoredRevision: entry.Revision,

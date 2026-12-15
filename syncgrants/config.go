@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -39,6 +40,10 @@ const (
 	maxEmptyRetryAfter      = 24 * time.Hour
 	defaultReceiptCacheTTL  = 30 * time.Second
 	maxReceiptCacheTTL      = time.Minute
+	defaultReceiptRate      = 1.0
+	defaultReceiptBurst     = 10
+	defaultLimiterTTL       = 2 * time.Minute
+	maxLimiterTTL           = 24 * time.Hour
 
 	placeholderNetworkId   = "N4N1wDHFpFpovXBqdbq2TDXE9tXdXbtV1eTJFpKJW4YeaJqR12"
 	ed25519ProtoPubKeySize = 36
@@ -69,9 +74,12 @@ var (
 		"emptyRetryAfter",
 		"enforced",
 		"maxReceiptPeriod",
+		"maxSignConcurrency",
 		"mode",
 		"providers",
+		"receiptBurst",
 		"receiptCacheTTL",
+		"receiptRate",
 	}
 	allowedDefaultGrantFields = []string{
 		"allSpaces",
@@ -88,15 +96,18 @@ var (
 
 // Config configures the coordinator sync grants store and enforcement behavior.
 type Config struct {
-	DefaultGrant     *DefaultGrantConfig `yaml:"defaultGrant"`
-	CollName         string              `yaml:"collName"`
-	CohortCollName   string              `yaml:"cohortCollName"`
-	Mode             string              `yaml:"mode"`
-	Providers        []ProviderConfig    `yaml:"providers"`
-	MaxReceiptPeriod time.Duration       `yaml:"maxReceiptPeriod"`
-	EmptyRetryAfter  time.Duration       `yaml:"emptyRetryAfter"`
-	ReceiptCacheTTL  time.Duration       `yaml:"receiptCacheTTL"`
-	Enforced         bool                `yaml:"enforced"`
+	DefaultGrant       *DefaultGrantConfig `yaml:"defaultGrant"`
+	CollName           string              `yaml:"collName"`
+	CohortCollName     string              `yaml:"cohortCollName"`
+	Mode               string              `yaml:"mode"`
+	Providers          []ProviderConfig    `yaml:"providers"`
+	MaxReceiptPeriod   time.Duration       `yaml:"maxReceiptPeriod"`
+	EmptyRetryAfter    time.Duration       `yaml:"emptyRetryAfter"`
+	ReceiptCacheTTL    time.Duration       `yaml:"receiptCacheTTL"`
+	ReceiptRate        float64             `yaml:"receiptRate"`
+	ReceiptBurst       int                 `yaml:"receiptBurst"`
+	MaxSignConcurrency int                 `yaml:"maxSignConcurrency"`
+	Enforced           bool                `yaml:"enforced"`
 }
 
 // UnmarshalYAML decodes Config strictly on the YAML AST so unknown fields fail closed while preserving document anchors.
@@ -156,15 +167,54 @@ func (c Config) EffectiveEmptyRetryAfter() time.Duration {
 	return c.EmptyRetryAfter
 }
 
-// EffectiveReceiptCacheTTL returns the per-account receipt cache TTL capped at 1m, defaulting to 30s.
+// EffectiveReceiptCacheTTL returns the per-account receipt cache TTL capped at min(1m, max(1s, maxReceiptPeriod/4)), defaulting to 30s.
 func (c Config) EffectiveReceiptCacheTTL() time.Duration {
-	if c.ReceiptCacheTTL == 0 {
-		return defaultReceiptCacheTTL
+	ttl := c.ReceiptCacheTTL
+	if ttl == 0 {
+		ttl = defaultReceiptCacheTTL
 	}
-	if c.ReceiptCacheTTL > maxReceiptCacheTTL {
-		return maxReceiptCacheTTL
+	periodCap := max(time.Second, c.EffectiveMaxReceiptPeriod()/4)
+	return min(ttl, maxReceiptCacheTTL, periodCap)
+}
+
+// EffectiveLimiterTTL returns the per-account rate limiter cache TTL, at least max(2m, refillDuration) and capped at 24h.
+func (c Config) EffectiveLimiterTTL() time.Duration {
+	r := c.EffectiveReceiptRate()
+	b := c.EffectiveReceiptBurst()
+	ttl := defaultLimiterTTL
+	if r > 0 && b > 0 {
+		refillSec := float64(b) / r
+		if refillSec >= float64(maxLimiterTTL/time.Second) {
+			return maxLimiterTTL
+		}
+		refillDur := time.Duration(math.Ceil(refillSec * float64(time.Second)))
+		ttl = max(ttl, refillDur)
 	}
-	return c.ReceiptCacheTTL
+	return ttl
+}
+
+// EffectiveReceiptRate returns the per-account receipt request rate in tokens per second, defaulting to 1.0.
+func (c Config) EffectiveReceiptRate() float64 {
+	if c.ReceiptRate == 0 {
+		return defaultReceiptRate
+	}
+	return c.ReceiptRate
+}
+
+// EffectiveReceiptBurst returns the per-account receipt request burst size, defaulting to 10.
+func (c Config) EffectiveReceiptBurst() int {
+	if c.ReceiptBurst == 0 {
+		return defaultReceiptBurst
+	}
+	return c.ReceiptBurst
+}
+
+// EffectiveMaxSignConcurrency returns the maximum concurrent receipt signing operations.
+func (c Config) EffectiveMaxSignConcurrency() int {
+	if c.MaxSignConcurrency > 0 {
+		return c.MaxSignConcurrency
+	}
+	return max(4, runtime.GOMAXPROCS(0)*2)
 }
 
 // Validate checks configuration values so invalid modes, reserved sources, or malformed defaults fail closed.
@@ -208,6 +258,15 @@ func (c Config) Validate() error {
 	}
 	if c.ReceiptCacheTTL > 0 && c.ReceiptCacheTTL < time.Second {
 		return fmt.Errorf("invalid syncGrants.receiptCacheTTL %v: must be >= 1s", c.ReceiptCacheTTL)
+	}
+	if math.IsNaN(c.ReceiptRate) || math.IsInf(c.ReceiptRate, 0) || c.ReceiptRate < 0 {
+		return fmt.Errorf("invalid syncGrants.receiptRate %v: must be finite and >= 0", c.ReceiptRate)
+	}
+	if c.ReceiptBurst < 0 {
+		return fmt.Errorf("invalid syncGrants.receiptBurst %d: must be >= 0", c.ReceiptBurst)
+	}
+	if c.MaxSignConcurrency < 0 {
+		return fmt.Errorf("invalid syncGrants.maxSignConcurrency %d: must be >= 0", c.MaxSignConcurrency)
 	}
 	if c.DefaultGrant != nil {
 		if err := c.DefaultGrant.Validate(); err != nil {

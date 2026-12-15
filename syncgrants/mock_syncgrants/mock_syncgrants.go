@@ -16,6 +16,7 @@ import (
 	syncgrants "github.com/anyproto/any-sync-coordinator/syncgrants"
 	app "github.com/anyproto/any-sync/app"
 	coordinatorproto "github.com/anyproto/any-sync/coordinator/coordinatorproto"
+	crypto "github.com/anyproto/any-sync/util/crypto"
 	gomock "go.uber.org/mock/gomock"
 )
 
@@ -112,6 +113,21 @@ func (m *MockSyncGrants) Init(a *app.App) error {
 func (mr *MockSyncGrantsMockRecorder) Init(a any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Init", reflect.TypeOf((*MockSyncGrants)(nil).Init), a)
+}
+
+// IssueReceipt mocks base method.
+func (m *MockSyncGrants) IssueReceipt(ctx context.Context, networkKey crypto.PrivKey, accountPubKey crypto.PubKey) (*coordinatorproto.GetSyncReceiptResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IssueReceipt", ctx, networkKey, accountPubKey)
+	ret0, _ := ret[0].(*coordinatorproto.GetSyncReceiptResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// IssueReceipt indicates an expected call of IssueReceipt.
+func (mr *MockSyncGrantsMockRecorder) IssueReceipt(ctx, networkKey, accountPubKey any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IssueReceipt", reflect.TypeOf((*MockSyncGrants)(nil).IssueReceipt), ctx, networkKey, accountPubKey)
 }
 
 // Mode mocks base method.

@@ -28,13 +28,5 @@ func (r *rpcHandler) AccountGrantsSet(ctx context.Context, req *coordinatorproto
 }
 
 func (r *rpcHandler) GetSyncReceipt(ctx context.Context, _ *coordinatorproto.GetSyncReceiptRequest) (resp *coordinatorproto.GetSyncReceiptResponse, err error) {
-	st := time.Now()
-	defer func() {
-		r.c.metric.RequestLog(ctx, "coordinator.getSyncReceipt",
-			metric.TotalDur(time.Since(st)),
-			zap.String("addr", peer.CtxPeerAddr(ctx)),
-			zap.Error(err),
-		)
-	}()
-	return nil, coordinatorproto.ErrUnexpected
+	return r.c.GetSyncReceipt(ctx)
 }

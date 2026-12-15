@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -147,6 +148,12 @@ func TestConfigValidationAndMetrics(t *testing.T) {
 		assert.Equal(t, 24*time.Hour, Config{EmptyRetryAfter: 48 * time.Hour}.EffectiveEmptyRetryAfter())
 		assert.Equal(t, 2*time.Hour, Config{EmptyRetryAfter: 2 * time.Hour}.EffectiveEmptyRetryAfter())
 		assert.Equal(t, time.Minute, Config{ReceiptCacheTTL: 5 * time.Minute}.EffectiveReceiptCacheTTL())
+		assert.Equal(t, 2500*time.Millisecond, Config{MaxReceiptPeriod: 10 * time.Second}.EffectiveReceiptCacheTTL())
+		assert.Equal(t, 10*time.Second, Config{MaxReceiptPeriod: 40 * time.Second, ReceiptCacheTTL: 45 * time.Second}.EffectiveReceiptCacheTTL())
+		assert.Equal(t, time.Second, Config{MaxReceiptPeriod: 2 * time.Second}.EffectiveReceiptCacheTTL())
+		assert.Equal(t, 2*time.Minute, Config{}.EffectiveLimiterTTL())
+		assert.Equal(t, 5*time.Minute, Config{ReceiptRate: 0.01, ReceiptBurst: 3}.EffectiveLimiterTTL())
+		assert.Equal(t, 24*time.Hour, Config{ReceiptRate: 1e-9, ReceiptBurst: 10}.EffectiveLimiterTTL())
 	})
 
 	t.Run("invalid configs fail closed", func(t *testing.T) {
@@ -229,6 +236,22 @@ func TestConfigValidationAndMetrics(t *testing.T) {
 			{
 				name: "sub-second receiptCacheTTL",
 				cfg:  Config{ReceiptCacheTTL: 500 * time.Millisecond},
+			},
+			{
+				name: "negative receiptRate",
+				cfg:  Config{ReceiptRate: -0.5},
+			},
+			{
+				name: "NaN receiptRate",
+				cfg:  Config{ReceiptRate: math.NaN()},
+			},
+			{
+				name: "+Inf receiptRate",
+				cfg:  Config{ReceiptRate: math.Inf(1)},
+			},
+			{
+				name: "-Inf receiptRate",
+				cfg:  Config{ReceiptRate: math.Inf(-1)},
 			},
 			{
 				name: "reserved source admin in providers",
@@ -316,6 +339,16 @@ func TestConfigValidationAndMetrics(t *testing.T) {
 		var emptyCfg Config
 		require.NoError(t, yaml.Unmarshal([]byte("null\n"), &emptyCfg))
 		require.NoError(t, emptyCfg.Validate())
+
+		for _, nonFiniteYAML := range []string{
+			"receiptRate: .nan\n",
+			"receiptRate: .inf\n",
+			"receiptRate: -.inf\n",
+		} {
+			var cfg Config
+			require.NoError(t, yaml.Unmarshal([]byte(nonFiniteYAML), &cfg))
+			require.Error(t, cfg.Validate(), "yaml:\n%s", nonFiniteYAML)
+		}
 
 		oversizedSpaces := make([]string, 110)
 		for i := range oversizedSpaces {
