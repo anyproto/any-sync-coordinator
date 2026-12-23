@@ -99,6 +99,11 @@ func (d *database) Tx(ctx context.Context, f func(txCtx mongo.SessionContext) er
 			// being retried.
 			_, txErr := sessCtx.WithTransaction(ctxWithCb, func(txCtx mongo.SessionContext) (interface{}, error) {
 				cbs.fns = cbs.fns[:0]
+				// without a primary the driver labels a cancelled operation as transient,
+				// and WithTransaction would repeat it in a busy loop
+				if ctxErr := txCtx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
 				return nil, f(txCtx)
 			})
 			return txErr
