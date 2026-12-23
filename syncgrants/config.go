@@ -59,6 +59,7 @@ var (
 		"fileUsage",
 		"identities",
 		"identityRepo",
+		"inboxLock",
 		"inboxMessages",
 		"invites",
 		"log",

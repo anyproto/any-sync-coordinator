@@ -3,6 +3,7 @@ package inbox
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/anyproto/any-sync-coordinator/db"
 	"github.com/anyproto/any-sync-coordinator/subscribe"
@@ -275,6 +276,10 @@ type fixture struct {
 }
 
 func (fx *fixture) Finish(t *testing.T) {
+	// notifications come from a change stream, some time after the message is stored
+	assert.Eventually(t, fx.ctrl.Satisfied, 5*time.Second, 5*time.Millisecond)
 	require.NoError(t, fx.a.Close(ctx))
+	// ends the change stream, so messages of other tests don't reach the mocks
+	require.NoError(t, fx.db.Db().Client().Disconnect(ctx))
 	fx.ctrl.Finish()
 }
