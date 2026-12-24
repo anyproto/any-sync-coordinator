@@ -9,6 +9,7 @@ import (
 	"github.com/anyproto/any-sync/app"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/mongo"
 
 	"github.com/anyproto/any-sync-coordinator/db"
 )
@@ -64,6 +65,23 @@ func TestDeletionLog_GetAfter(t *testing.T) {
 		}
 	})
 
+}
+
+func TestDeletionLog_Last(t *testing.T) {
+	fx := newFixture(t)
+	defer fx.finish(t)
+	_, err := fx.Last(ctx)
+	require.ErrorIs(t, err, mongo.ErrNoDocuments)
+
+	_, err = fx.Add(ctx, "spaceId1", "fileGroup", StatusRemovePrepare)
+	require.NoError(t, err)
+	id, err := fx.Add(ctx, "spaceId2", "fileGroup", StatusOk)
+	require.NoError(t, err)
+	last, err := fx.Last(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, id, last.Id.Hex())
+	assert.Equal(t, "spaceId2", last.SpaceId)
+	assert.Equal(t, StatusOk, last.Status)
 }
 
 func TestDeletionLog_AddOwnershipChange(t *testing.T) {

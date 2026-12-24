@@ -1,6 +1,7 @@
 package spacestatus
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -56,6 +57,11 @@ func (fx *fixture) setDeletion(t *testing.T, spaceId string, payloadType coordin
 		SpaceId:              spaceId,
 	}, SpaceStatusCreated)
 	require.NoError(t, err)
+}
+
+// sweep looks for spaces in deletion once, as the deleter does in every period
+func (fx *fixture) sweep(t *testing.T) {
+	require.NoError(t, (&spaceDeleter{spaces: fx.delayed.spaces, deleter: fx.delayed.delSender}).delete(ctx))
 }
 
 func (fx *fixture) requireStatus(t *testing.T, spaceId string, status int) {
@@ -138,5 +144,105 @@ func TestSpaceStatus_OneToOneAccountDelete(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, fx.AccountRevertDeletion(ctx, AccountInfo{Identity: s.first}))
 		fx.requireLiveOneToOne(t, s)
+		assert.Equal(t, []deletionlog.Status{deletionlog.StatusRemovePrepare, deletionlog.StatusOk}, fx.logged(t, s.oneToOne))
+	})
+}
+
+func TestSpaceStatus_OneToOneSweep(t *testing.T) {
+	const (
+		account = coordinatorproto.DeletionPayloadType_Account
+		confirm = coordinatorproto.DeletionPayloadType_Confirm
+	)
+	fromNow := func(d time.Duration) time.Time { return time.Now().Add(d) }
+
+	for name, tc := range map[string]struct {
+		headerType    string
+		payloadType   coordinatorproto.DeletionPayloadType
+		toBeDeletedIn time.Duration
+		regularStatus int
+	}{
+		"in its deletion period":                 {anyOneToOneSpaceType, account, time.Hour, SpaceStatusDeletionPending},
+		"after its deletion period":              {oneToOneSpaceType, account, -time.Minute, SpaceStatusDeleted},
+		"after its period, header type not kept": {"", account, -time.Minute, SpaceStatusDeleted},
+		"deleted on its own, period not ended":   {anyOneToOneSpaceType, confirm, time.Hour, SpaceStatusDeletionPending},
+		"deleted on its own, after that period":  {anyOneToOneSpaceType, confirm, -time.Minute, SpaceStatusDeleted},
+	} {
+		t.Run("a 1-1 space in deletion is restored: "+name, func(t *testing.T) {
+			fx := newFixture(t, 1, 0)
+			defer fx.Finish(t)
+			s := fx.newOneToOneSpaces(t, tc.headerType)
+			for _, spaceId := range []string{s.oneToOne, s.regular} {
+				fx.setDeletion(t, spaceId, tc.payloadType, fromNow(-time.Hour), fromNow(tc.toBeDeletedIn))
+			}
+			// the account of the member that signed first is in deletion, or deleted for good
+			if tc.payloadType == account {
+				fx.setDeletion(t, s.tech, account, fromNow(-time.Hour), fromNow(tc.toBeDeletedIn))
+				if tc.toBeDeletedIn < 0 {
+					fx.finalDelete(t, s.tech, SpaceStatusDeletionPending)
+				}
+			}
+			require.ErrorIs(t, fx.signOneToOne(s, s.second), coordinatorproto.ErrSpaceIsDeleted)
+
+			fx.sweep(t)
+			fx.requireLiveOneToOne(t, s)
+			restored := []deletionlog.Status{deletionlog.StatusRemovePrepare, deletionlog.StatusOk}
+			assert.Equal(t, restored, fx.logged(t, s.oneToOne))
+			fx.requireStatus(t, s.regular, tc.regularStatus)
+
+			// there is nothing left to restore
+			fx.sweep(t)
+			assert.Equal(t, restored, fx.logged(t, s.oneToOne))
+		})
+	}
+	t.Run("a 1-1 space that was put in deletion a moment ago is restored", func(t *testing.T) {
+		fx := newFixture(t, 1, 0)
+		defer fx.Finish(t)
+		s := fx.newOneToOneSpaces(t, anyOneToOneSpaceType)
+		fx.setDeletion(t, s.oneToOne, account, time.Now(), fromNow(time.Hour))
+
+		fx.sweep(t)
+		fx.requireLiveOneToOne(t, s)
+	})
+	for name, ofOtherSpace := range map[string]bool{"its own deletion": false, "a record of another space": true} {
+		t.Run("a 1-1 space waits while the nodes would read the restore before "+name, func(t *testing.T) {
+			fx := newFixture(t, 1, 0)
+			defer fx.Finish(t)
+			s := fx.newOneToOneSpaces(t, anyOneToOneSpaceType)
+			fx.setDeletion(t, s.oneToOne, account, fromNow(-time.Hour), fromNow(-time.Minute))
+			// another coordinator added the record under an id that sorts after the ids of this one for
+			// the next seconds, and a node has read it
+			later := primitive.NewObjectIDFromTimestamp(fromNow(3 * time.Second))
+			record := deletionlog.Record{Id: &later, SpaceId: s.oneToOne, Status: deletionlog.StatusRemovePrepare}
+			if ofOtherSpace {
+				record.SpaceId, record.Status = s.regular, deletionlog.StatusOk
+			}
+			status := fx.SpaceStatus.(*spaceStatus)
+			_, err := status.db.Db().Collection("deletionLog").InsertOne(ctx, record)
+			require.NoError(t, err)
+
+			fx.sweep(t)
+			fx.requireStatus(t, s.oneToOne, SpaceStatusDeletionPending)
+			assert.NotContains(t, fx.logged(t, s.oneToOne), deletionlog.StatusOk)
+
+			time.Sleep(time.Until(later.Timestamp().Add(time.Second)))
+			fx.sweep(t)
+			fx.requireLiveOneToOne(t, s)
+			records, _, err := status.deletionLog.GetAfter(ctx, later.Hex(), 0)
+			require.NoError(t, err)
+			require.Len(t, records, 1)
+			assert.Equal(t, s.oneToOne, records[0].SpaceId)
+			assert.Equal(t, deletionlog.StatusOk, records[0].Status)
+		})
+	}
+	t.Run("a deleted 1-1 space stays deleted: the nodes removed it", func(t *testing.T) {
+		fx := newFixture(t, 1, 0)
+		defer fx.Finish(t)
+		s := fx.newOneToOneSpaces(t, anyOneToOneSpaceType)
+		fx.setDeletion(t, s.oneToOne, account, fromNow(-time.Hour), fromNow(-time.Hour))
+		fx.finalDelete(t, s.oneToOne, SpaceStatusDeletionPending)
+
+		fx.sweep(t)
+		fx.requireStatus(t, s.oneToOne, SpaceStatusDeleted)
+		assert.False(t, slices.Contains(fx.logged(t, s.oneToOne), deletionlog.StatusOk))
 	})
 }

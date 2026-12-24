@@ -62,9 +62,13 @@ func (c mockConfig) Name() (name string) {
 type delayedDeleter struct {
 	runCh chan struct{}
 	SpaceDeleter
+	// what Run was given, to run the deleter once
+	spaces    *mongo.Collection
+	delSender Deleter
 }
 
 func (d *delayedDeleter) Run(spaces *mongo.Collection, delSender Deleter) {
+	d.spaces, d.delSender = spaces, delSender
 	go func() {
 		<-d.runCh
 		d.SpaceDeleter.Run(spaces, delSender)
@@ -1096,7 +1100,7 @@ func newFixture(t *testing.T, deletionPeriod, spaceLimit int) *fixture {
 	}
 	getSpaceDeleter = func(runSeconds int, deletionPeriod time.Duration) SpaceDeleter {
 		del := newSpaceDeleter(runSeconds, deletionPeriod)
-		fx.delayed = &delayedDeleter{make(chan struct{}), del}
+		fx.delayed = &delayedDeleter{runCh: make(chan struct{}), SpaceDeleter: del}
 		return fx.delayed
 	}
 	fx.a.Register(mockConfig{

@@ -116,6 +116,21 @@ func (mr *MockDeletionLogMockRecorder) Init(a any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Init", reflect.TypeOf((*MockDeletionLog)(nil).Init), a)
 }
 
+// Last mocks base method.
+func (m *MockDeletionLog) Last(ctx context.Context) (deletionlog.Record, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Last", ctx)
+	ret0, _ := ret[0].(deletionlog.Record)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// Last indicates an expected call of Last.
+func (mr *MockDeletionLogMockRecorder) Last(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Last", reflect.TypeOf((*MockDeletionLog)(nil).Last), ctx)
+}
+
 // Name mocks base method.
 func (m *MockDeletionLog) Name() string {
 	m.ctrl.T.Helper()

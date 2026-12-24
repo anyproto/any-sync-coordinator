@@ -87,6 +87,8 @@ var (
 	// take none: the deletion of the child became final after the caller read its status. The caller
 	// reads the status again and decides anew.
 	ErrChildTakesPlace = errors.New("the sign of the child space takes a place")
+
+	errRestoreNotLast = errors.New("the restore is not the last record of the deletion log")
 )
 
 const collName = "spaces"
@@ -1012,18 +1014,48 @@ func (s *spaceStatus) Run(ctx context.Context) (err error) {
 	}); err != nil {
 		return err
 	}
-	s.deleter.Run(s.spaces, func(ctx context.Context, spaceId string) error {
-		_, err = s.setStatus(
-			ctx,
-			StatusChange{
-				Status:  SpaceStatusDeleted,
-				SpaceId: spaceId,
-			},
-			SpaceStatusDeletionPending,
-		)
-		return err
-	})
+	s.deleter.Run(s.spaces, s.finishDeletion)
 	return
+}
+
+// finishDeletion ends the deletion of a pending space. A 1-1 space is restored: an earlier version put
+// it in deletion with the account of one member, and the other member still uses it.
+func (s *spaceStatus) finishDeletion(ctx context.Context, entry *StatusEntry) (err error) {
+	if entry.Type == SpaceTypeOneToOne {
+		return s.restoreOneToOne(ctx, entry.SpaceId)
+	}
+	_, err = s.setStatus(ctx, StatusChange{Status: SpaceStatusDeleted, SpaceId: entry.SpaceId}, SpaceStatusDeletionPending)
+	return err
+}
+
+func (s *spaceStatus) restoreOneToOne(ctx context.Context, spaceId string) (err error) {
+	err = s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
+		change := StatusChange{Status: SpaceStatusCreated, SpaceId: spaceId}
+		if _, err := s.setStatusTx(txCtx, change, SpaceStatusDeletionPending); err != nil {
+			return err
+		}
+		// The ids of records that two coordinators add in the same second are in no order, and a node
+		// reads only what comes after the last record it saw, of any space. When the restore is not
+		// the last one, nothing is written and the next run tries again. The check doesn't see a record
+		// that another transaction commits at the same moment.
+		last, err := s.deletionLog.Last(txCtx)
+		if err != nil {
+			return err
+		}
+		if last.SpaceId != spaceId || last.Status != deletionlog.StatusOk {
+			return errRestoreNotLast
+		}
+		return nil
+	})
+	if err != nil {
+		// another coordinator can be the one that restored it
+		if !errors.Is(err, coordinatorproto.ErrSpaceIsCreated) {
+			log.Warn("failed to restore a 1-1 space that is in deletion", zap.String("spaceId", spaceId), zap.Error(err))
+		}
+		return err
+	}
+	log.Info("restored a 1-1 space that was in deletion", zap.String("spaceId", spaceId))
+	return nil
 }
 
 func (s *spaceStatus) Close(ctx context.Context) (err error) {

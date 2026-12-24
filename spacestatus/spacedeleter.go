@@ -12,7 +12,8 @@ import (
 
 const deletionTimeout = time.Second * 100
 
-type Deleter func(ctx context.Context, spaceId string) (err error)
+// Deleter ends the deletion of a pending space
+type Deleter func(ctx context.Context, entry *StatusEntry) (err error)
 
 type SpaceDeleter interface {
 	Run(spaces *mongo.Collection, delSender Deleter)
@@ -41,6 +42,7 @@ func (d oldPendingSpacesQuery) toMap() bson.M {
 
 // newPendingSpacesQuery returns spaces that are pending deletion and have a deletion timestamp
 // this allows us to have different deletion periods for different spaces
+// a 1-1 space does not wait for the end of its period: it is restored, not deleted
 type newPendingSpacesQuery struct {
 }
 
@@ -49,10 +51,10 @@ func (n newPendingSpacesQuery) toMap() bson.M {
 		bson.D{{"status",
 			bson.M{
 				"$eq": SpaceStatusDeletionPending}}},
-		bson.D{{"toBeDeletedTimestamp",
-			bson.M{
-				"$gt":  0,
-				"$lte": time.Now().Unix()}}},
+		bson.M{"$or": bson.A{
+			bson.M{"toBeDeletedTimestamp": bson.M{"$gt": 0, "$lte": time.Now().Unix()}},
+			bson.M{"type": SpaceTypeOneToOne},
+		}},
 	}}
 }
 
@@ -131,7 +133,7 @@ func (s *spaceDeleter) processEntry(ctx context.Context, cur *mongo.Cursor) (err
 	if err != nil {
 		return
 	}
-	return s.deleter(ctx, entry.SpaceId)
+	return s.deleter(ctx, entry)
 }
 
 func (s *spaceDeleter) Close() {
