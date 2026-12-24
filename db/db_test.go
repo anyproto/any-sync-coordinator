@@ -84,7 +84,7 @@ func TestDatabase_TxRetryPause(t *testing.T) {
 		var calls int
 		err := d.Tx(ctx, func(mongo.SessionContext) error {
 			if calls++; calls > 200 {
-				cancel()
+				return errors.New("repeated without a pause")
 			}
 			return mongo.CommandError{Labels: []string{transientTransactionErrorLabel}}
 		})
