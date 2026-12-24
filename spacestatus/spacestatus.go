@@ -234,11 +234,12 @@ func (s *spaceStatus) AccountDelete(ctx context.Context, payload AccountDeletion
 		if !live {
 			return coordinatorproto.ErrAccountIsDeleted
 		}
-		status := SpaceStatusCreated
-		// Find all spaces with SpaceStatusCreated status for the given identity
-		cursor, err := s.spaces.Find(txCtx, findStatusQuery{
-			Status:   &status,
-			Identity: identity,
+		// Find all spaces with SpaceStatusCreated status for the given identity. A 1-1 space is not among
+		// them: it belongs to both of its members, and its identity is only the one that signed it first.
+		cursor, err := s.spaces.Find(txCtx, bson.M{
+			"status":   SpaceStatusCreated,
+			"identity": identity,
+			"type":     bson.M{"$ne": SpaceTypeOneToOne},
 		})
 		if err != nil {
 			return unexpectedOrTransient(err)
