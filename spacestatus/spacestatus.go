@@ -457,6 +457,10 @@ func (s *spaceStatus) ChangeStatus(ctx context.Context, change StatusChange) (en
 			if entry, err = s.setStatusTx(txCtx, change, SpaceStatusCreated); err != nil {
 				return err
 			}
+			// a 1-1 space belongs to both of its members, so neither of them deletes it
+			if entry.Type == SpaceTypeOneToOne {
+				return coordinatorproto.ErrUnexpected
+			}
 			return s.checkNoChildrenTx(txCtx, change.SpaceId)
 		})
 		if err == nil && final {

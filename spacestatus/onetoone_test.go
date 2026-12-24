@@ -246,3 +246,19 @@ func TestSpaceStatus_OneToOneSweep(t *testing.T) {
 		assert.False(t, slices.Contains(fx.logged(t, s.oneToOne), deletionlog.StatusOk))
 	})
 }
+
+func TestSpaceStatus_OneToOneChangeStatus(t *testing.T) {
+	fx := newFixture(t, 1, 0)
+	defer fx.Finish(t)
+	s := fx.newOneToOneSpaces(t, anyOneToOneSpaceType)
+
+	_, err := fx.ChangeStatus(ctx, StatusChange{
+		DeletionPayload: []byte("payload"),
+		Identity:        s.first,
+		SpaceId:         s.oneToOne,
+		Status:          SpaceStatusDeletionPending,
+	})
+	require.ErrorIs(t, err, coordinatorproto.ErrUnexpected)
+	fx.requireLiveOneToOne(t, s)
+	assert.Empty(t, fx.logged(t, s.oneToOne))
+}

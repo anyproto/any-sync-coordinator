@@ -30,6 +30,8 @@ func TestOneToOneScenario_AccountDeletion(t *testing.T) {
 		assert.Equal(t, coordinatorproto.SpaceStatus_SpaceStatusCreated, n.statusCheck(staying, oneToOne.id).Status)
 		require.NoError(t, n.signOnly(staying, oneToOne, false))
 	}
+	require.ErrorIs(t, n.deleteByStatusChange(leaving, oneToOne.id), coordinatorproto.ErrUnexpected)
+	requireLive()
 	require.NoError(t, n.deleteAccount(leaving))
 	assert.Equal(t, spacestatus.SpaceStatusDeletionPending, n.status(own.id).Status)
 	requireLive()
