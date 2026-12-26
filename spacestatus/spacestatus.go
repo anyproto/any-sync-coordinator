@@ -1019,6 +1019,11 @@ func (s *spaceStatus) Run(ctx context.Context) (err error) {
 			Keys:    bson.D{{Key: "parentSpaceId", Value: 1}, {Key: "status", Value: 1}},
 			Options: options.Index().SetPartialFilterExpression(bson.M{"parentSpaceId": bson.M{"$exists": true}}),
 		},
+		// serves the deleter, which looks for the few spaces in deletion in every period
+		{
+			Keys:    bson.D{{Key: "status", Value: 1}, {Key: "type", Value: 1}, {Key: "toBeDeletedTimestamp", Value: 1}},
+			Options: options.Index().SetPartialFilterExpression(bson.M{"status": SpaceStatusDeletionPending}),
+		},
 	}); err != nil {
 		return err
 	}
@@ -1026,8 +1031,8 @@ func (s *spaceStatus) Run(ctx context.Context) (err error) {
 	return
 }
 
-// finishDeletion ends the deletion of a pending space. A 1-1 space is restored: an earlier version put
-// it in deletion with the account of one member, and the other member still uses it.
+// finishDeletion ends the deletion of a pending space. A 1-1 space is restored: it belongs to both of
+// its members, and the deletion was made for only one of them.
 func (s *spaceStatus) finishDeletion(ctx context.Context, entry *StatusEntry) (err error) {
 	if entry.Type == SpaceTypeOneToOne {
 		return s.restoreOneToOne(ctx, entry.SpaceId)
@@ -1038,8 +1043,12 @@ func (s *spaceStatus) finishDeletion(ctx context.Context, entry *StatusEntry) (e
 
 func (s *spaceStatus) restoreOneToOne(ctx context.Context, spaceId string) (err error) {
 	err = s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
-		change := StatusChange{Status: SpaceStatusCreated, SpaceId: spaceId}
-		if _, err := s.setStatusTx(txCtx, change, SpaceStatusDeletionPending); err != nil {
+		entry, err := s.modifyStatus(txCtx, StatusChange{Status: SpaceStatusCreated, SpaceId: spaceId}, SpaceStatusDeletionPending)
+		if err != nil {
+			return err
+		}
+		id, err := s.deletionLog.Add(txCtx, spaceId, entry.Identity, deletionlog.StatusOk)
+		if err != nil {
 			return err
 		}
 		// The ids of records that two coordinators add in the same second are in no order, and a node
@@ -1050,20 +1059,20 @@ func (s *spaceStatus) restoreOneToOne(ctx context.Context, spaceId string) (err 
 		if err != nil {
 			return err
 		}
-		if last.SpaceId != spaceId || last.Status != deletionlog.StatusOk {
+		if last.Id.Hex() != id {
 			return errRestoreNotLast
 		}
 		return nil
 	})
-	if err != nil {
-		// another coordinator can be the one that restored it
-		if !errors.Is(err, coordinatorproto.ErrSpaceIsCreated) {
-			log.Warn("failed to restore a 1-1 space that is in deletion", zap.String("spaceId", spaceId), zap.Error(err))
-		}
-		return err
+	switch {
+	case err == nil:
+		log.Info("restored a 1-1 space that was in deletion", zap.String("spaceId", spaceId))
+	case errors.Is(err, errRestoreNotLast), errors.Is(err, coordinatorproto.ErrSpaceIsCreated), ctx.Err() != nil:
+		// it waits for the next run, another coordinator restored it, or this one stops
+	default:
+		log.Warn("failed to restore a 1-1 space that is in deletion", zap.String("spaceId", spaceId), zap.Error(err))
 	}
-	log.Info("restored a 1-1 space that was in deletion", zap.String("spaceId", spaceId))
-	return nil
+	return err
 }
 
 func (s *spaceStatus) Close(ctx context.Context) (err error) {

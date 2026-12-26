@@ -2,6 +2,7 @@ package spacestatus
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/anyproto/any-sync/util/periodicsync"
@@ -30,6 +31,7 @@ func (d oldPendingSpacesQuery) toMap() bson.M {
 		bson.D{{"status",
 			bson.M{
 				"$eq": SpaceStatusDeletionPending}}},
+		bson.D{{"type", bson.M{"$ne": SpaceTypeOneToOne}}},
 		bson.D{{"toBeDeletedTimestamp",
 			bson.M{
 				"$exists": false}}},
@@ -42,7 +44,6 @@ func (d oldPendingSpacesQuery) toMap() bson.M {
 
 // newPendingSpacesQuery returns spaces that are pending deletion and have a deletion timestamp
 // this allows us to have different deletion periods for different spaces
-// a 1-1 space does not wait for the end of its period: it is restored, not deleted
 type newPendingSpacesQuery struct {
 }
 
@@ -51,11 +52,21 @@ func (n newPendingSpacesQuery) toMap() bson.M {
 		bson.D{{"status",
 			bson.M{
 				"$eq": SpaceStatusDeletionPending}}},
-		bson.M{"$or": bson.A{
-			bson.M{"toBeDeletedTimestamp": bson.M{"$gt": 0, "$lte": time.Now().Unix()}},
-			bson.M{"type": SpaceTypeOneToOne},
-		}},
+		bson.D{{"type", bson.M{"$ne": SpaceTypeOneToOne}}},
+		bson.D{{"toBeDeletedTimestamp",
+			bson.M{
+				"$gt":  0,
+				"$lte": time.Now().Unix()}}},
 	}}
+}
+
+// pendingOneToOneQuery returns the 1-1 spaces that are pending deletion. They are restored, so they do
+// not wait for the end of their period.
+type pendingOneToOneQuery struct {
+}
+
+func (p pendingOneToOneQuery) toMap() bson.M {
+	return bson.M{"status": SpaceStatusDeletionPending, "type": SpaceTypeOneToOne}
 }
 
 type StatusEntry struct {
@@ -101,30 +112,39 @@ func (s *spaceDeleter) Run(spaces *mongo.Collection, deleter Deleter) {
 }
 
 func (s *spaceDeleter) delete(ctx context.Context) (err error) {
-	processQuery := func(query interface{}) error {
-		cur, err := s.spaces.Find(ctx, query)
-		if err != nil {
-			return err
-		}
-		for cur.Next(ctx) {
-			err = s.processEntry(ctx, cur)
-			if err != nil {
-				log.Debug("failed to process entry", zap.Error(err))
-				continue
-			}
-		}
-		return nil
+	// The restores come first: a purge can wait for the next run, but a member of a 1-1 space can't use
+	// it until then. A query that fails does not keep the next ones from running.
+	return errors.Join(
+		s.processQuery(ctx, pendingOneToOneQuery{}.toMap()),
+		s.processQuery(ctx, oldPendingSpacesQuery{s.deletionPeriod}.toMap()),
+		s.processQuery(ctx, newPendingSpacesQuery{}.toMap()),
+	)
+}
+
+func (s *spaceDeleter) processQuery(ctx context.Context, query bson.M) (err error) {
+	cur, err := s.spaces.Find(ctx, query)
+	if err != nil {
+		return err
 	}
-	for _, query := range []interface{}{
-		oldPendingSpacesQuery{s.deletionPeriod}.toMap(),
-		newPendingSpacesQuery{}.toMap(),
-	} {
-		err = processQuery(query)
+	defer func() {
+		_ = cur.Close(ctx)
+	}()
+	for cur.Next(ctx) {
+		err = s.processEntry(ctx, cur)
+		if errors.Is(err, errRestoreNotLast) {
+			// the other restores would have to wait too
+			log.Debug("the restore of 1-1 spaces waits for the next run", zap.Error(err))
+			return nil
+		}
 		if err != nil {
-			return
+			log.Debug("failed to process entry", zap.Error(err))
+		}
+		// the cursor would still return the entries that it has read
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 	}
-	return
+	return cur.Err()
 }
 
 func (s *spaceDeleter) processEntry(ctx context.Context, cur *mongo.Cursor) (err error) {

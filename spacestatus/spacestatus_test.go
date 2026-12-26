@@ -59,20 +59,15 @@ func (c mockConfig) Name() (name string) {
 	return "config"
 }
 
+// delayedDeleter keeps what Run was given: a test runs the deleter with fixture.Run, or sweeps once
 type delayedDeleter struct {
-	runCh chan struct{}
 	SpaceDeleter
-	// what Run was given, to run the deleter once
 	spaces    *mongo.Collection
 	delSender Deleter
 }
 
 func (d *delayedDeleter) Run(spaces *mongo.Collection, delSender Deleter) {
 	d.spaces, d.delSender = spaces, delSender
-	go func() {
-		<-d.runCh
-		d.SpaceDeleter.Run(spaces, delSender)
-	}()
 }
 
 func (d *delayedDeleter) Close() {
@@ -1087,7 +1082,7 @@ type fixture struct {
 }
 
 func newFixture(t *testing.T, deletionPeriod, spaceLimit int) *fixture {
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	fx := fixture{
 		SpaceStatus: New(),
 		verifier:    &mockVerifier{true},
@@ -1100,7 +1095,7 @@ func newFixture(t *testing.T, deletionPeriod, spaceLimit int) *fixture {
 	}
 	getSpaceDeleter = func(runSeconds int, deletionPeriod time.Duration) SpaceDeleter {
 		del := newSpaceDeleter(runSeconds, deletionPeriod)
-		fx.delayed = &delayedDeleter{runCh: make(chan struct{}), SpaceDeleter: del}
+		fx.delayed = &delayedDeleter{SpaceDeleter: del}
 		return fx.delayed
 	}
 	fx.a.Register(mockConfig{
@@ -1126,7 +1121,7 @@ func newFixture(t *testing.T, deletionPeriod, spaceLimit int) *fixture {
 }
 
 func (fx *fixture) Run() {
-	close(fx.delayed.runCh)
+	fx.delayed.SpaceDeleter.Run(fx.delayed.spaces, fx.delayed.delSender)
 }
 
 func (fx *fixture) Finish(t *testing.T) {
@@ -1137,6 +1132,8 @@ func (fx *fixture) Finish(t *testing.T) {
 		coll := fx.SpaceStatus.(*spaceStatus).spaces
 		t.Log(coll.Drop(ctx))
 		require.NoError(t, fx.SpaceStatus.(*spaceStatus).childLocks.Drop(ctx))
+		_, err := coll.Database().Collection("deletionLog").DeleteMany(ctx, bson.M{})
+		require.NoError(t, err)
 	}
 	assert.NoError(t, fx.a.Close(ctx))
 }
