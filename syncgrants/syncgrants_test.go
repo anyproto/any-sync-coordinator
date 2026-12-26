@@ -330,7 +330,7 @@ func TestConfigValidationAndMetrics(t *testing.T) {
 		for _, reserved := range []string{
 			"spaces", "deletionLog", "inboxMessages", "invites", "identities",
 			"fileUsage", "nodeConf", "nodeconf", "aclEventLog", "log", "settings",
-			"accountLimit", "identityRepo", "childSpacesLock",
+			"accountLimit", "identityRepo", "childSpacesLock", "inboxLock",
 		} {
 			require.Error(t, Config{CollName: reserved}.Validate(), "collName=%s", reserved)
 			require.Error(t, Config{CohortCollName: reserved}.Validate(), "cohortCollName=%s", reserved)

@@ -2,7 +2,9 @@
 package inbox
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/mongo/readconcern"
 	"go.uber.org/zap"
 )
 
@@ -27,6 +30,13 @@ const (
 	defaultFetchLimit = 1000
 )
 
+// locksCollName names the collection with a document for each account that got a message.
+// Every transaction that stores a message for the account writes to its document.
+const locksCollName = "inboxLock"
+
+// receiverIndexName is the name that the driver gives to an index with these keys, as in existing databases.
+const receiverIndexName = "packet.receiverIdentity_1__id_1"
+
 var log = logger.NewNamed(CName)
 
 var (
@@ -34,7 +44,7 @@ var (
 )
 
 func New() InboxService {
-	return new(inbox)
+	return &inbox{now: time.Now}
 }
 
 type InboxService interface {
@@ -46,11 +56,14 @@ type inboxConfigProvider interface {
 	GetInbox() Config
 }
 type inbox struct {
+	db               db.Database
 	coll             *mongo.Collection
+	locks            *mongo.Collection
 	ctx              context.Context
 	ctxCancel        context.CancelFunc
 	subscribeService subscribe.SubscribeService
 	conf             Config
+	now              func() time.Time
 }
 
 func (s *inbox) Init(a *app.App) (err error) {
@@ -61,12 +74,18 @@ func (s *inbox) Init(a *app.App) (err error) {
 		s.conf.CollName = defaultCollName
 		log.Warn("using default inbox collection name", zap.String("collName", defaultCollName))
 	}
+	if s.conf.CollName == locksCollName {
+		return fmt.Errorf("invalid inbox.collName %q: reserved", locksCollName)
+	}
 	if s.conf.FetchLimit == 0 {
 		s.conf.FetchLimit = defaultFetchLimit
 		log.Warn("using default fetch limit for inbox fetch", zap.Int("fetchLimit", defaultFetchLimit))
 	}
 
-	s.coll = a.MustComponent(db.CName).(db.Database).Db().Collection(s.conf.CollName)
+	s.db = a.MustComponent(db.CName).(db.Database)
+	// a client keeps the id of a fetched message as its offset, so it must not get one that a failover can roll back
+	s.coll = s.db.Db().Collection(s.conf.CollName, options.Collection().SetReadConcern(readconcern.Majority()))
+	s.locks = s.db.Db().Collection(locksCollName)
 	s.subscribeService = a.MustComponent(subscribe.CName).(subscribe.SubscribeService)
 	return
 }
@@ -76,8 +95,10 @@ func (s *inbox) Name() (name string) {
 }
 
 func (s *inbox) Run(ctx context.Context) error {
+	_ = s.db.Db().CreateCollection(ctx, locksCollName)
 	_, err := s.coll.Indexes().CreateOne(ctx, mongo.IndexModel{
-		Keys: bson.D{bson.E{Key: "packet.receiverIdentity", Value: 1}, bson.E{Key: "_id", Value: 1}},
+		Keys:    bson.D{bson.E{Key: "packet.receiverIdentity", Value: 1}, bson.E{Key: "_id", Value: 1}},
+		Options: options.Index().SetName(receiverIndexName),
 	})
 	if err != nil {
 		return err
@@ -117,6 +138,8 @@ func verifyInboxMessageSignature(ctx context.Context, msg *InboxMessage) (err er
 	return nil
 }
 
+// InboxAddMessage stores a message with an id greater than the ids of all messages the receiver already has.
+// Clients fetch from the last id they processed, so a message stored with a smaller id would never reach them.
 func (s *inbox) InboxAddMessage(ctx context.Context, msg *InboxMessage) (err error) {
 	err = verifyInboxMessageSignature(ctx, msg)
 	if err != nil {
@@ -124,8 +147,49 @@ func (s *inbox) InboxAddMessage(ctx context.Context, msg *InboxMessage) (err err
 	}
 
 	msg.Packet.Payload.Timestamp = time.Now().Unix()
-	_, err = s.coll.InsertOne(ctx, msg)
-	return err
+	return s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
+		last, err := s.lastId(txCtx, msg.Packet.ReceiverIdentity)
+		if err != nil {
+			return err
+		}
+		msg.Id = nextId(s.now(), last)
+		// Two transactions that store a message for one receiver do not see each other's message. The write
+		// to the receiver's document makes them conflict, so the later one runs again and sees the first.
+		_, err = s.locks.UpdateOne(txCtx,
+			bson.M{"_id": msg.Packet.ReceiverIdentity},
+			bson.M{"$inc": bson.M{"rev": 1}},
+			options.Update().SetUpsert(true),
+		)
+		if err != nil {
+			return err
+		}
+		_, err = s.coll.InsertOne(txCtx, msg)
+		return err
+	})
+}
+
+// lastId returns the greatest message id of the receiver, a zero one if there are no messages.
+func (s *inbox) lastId(ctx context.Context, receiverIdentity string) (primitive.ObjectID, error) {
+	var last InboxMessage
+	err := s.coll.FindOne(ctx,
+		bson.M{"packet.receiverIdentity": receiverIdentity},
+		options.FindOne().SetSort(bson.M{"_id": -1}).SetProjection(bson.M{"_id": 1}),
+	).Decode(&last)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		err = nil
+	}
+	return last.Id, err
+}
+
+// nextId makes an id that is greater than last, whatever clock last was made with.
+func nextId(now time.Time, last primitive.ObjectID) primitive.ObjectID {
+	id := primitive.NewObjectIDFromTimestamp(now)
+	if bytes.Compare(id[:], last[:]) <= 0 {
+		// go just over the first 8 bytes of last, the time and most of the process part;
+		// the other 4 stay ours, so ids for different receivers hardly ever collide
+		binary.BigEndian.PutUint64(id[:8], binary.BigEndian.Uint64(last[:8])+1)
+	}
+	return id
 }
 
 type matchPipeline struct {
@@ -206,7 +270,10 @@ func (s *inbox) InboxFetch(ctx context.Context, offset string) (result *InboxFet
 	var messages []*InboxMessage
 	sort := bson.D{bson.E{Key: "_id", Value: 1}}
 
-	cursor, err := s.coll.Find(ctx, filter, options.Find().SetSort(sort).SetLimit(int64(s.conf.FetchLimit+1)))
+	// Mongo may prefer the index of _id. A scan of it passes the ids of other receivers, so it can be
+	// beyond the place of a message stored meanwhile and still return the next one.
+	opts := options.Find().SetSort(sort).SetLimit(int64(s.conf.FetchLimit + 1)).SetHint(receiverIndexName)
+	cursor, err := s.coll.Find(ctx, filter, opts)
 	if err != nil {
 		log.Warn("no new messages", zap.String("offset", offset))
 		return

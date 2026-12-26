@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"time"
 
 	"github.com/anyproto/any-sync/app"
@@ -33,6 +34,11 @@ func IsTransientTransactionError(err error) bool {
 	}
 	return false
 }
+
+const (
+	txMinRetryPause = 5 * time.Millisecond
+	txMaxRetryPause = 500 * time.Millisecond
+)
 
 const CName = "coordinator.db"
 
@@ -93,12 +99,27 @@ func (d *database) Tx(ctx context.Context, f func(txCtx mongo.SessionContext) er
 			// WithTransaction transparently retries the whole callback on
 			// transient errors (e.g. mongo WriteConflict, labeled
 			// TransientTransactionError) and retries the commit on
-			// UnknownTransactionCommitResult, with backoff and a safety
-			// deadline. This is the mongo-recommended retry loop; without it
-			// a WriteConflict under concurrency fails the caller instead of
-			// being retried.
+			// UnknownTransactionCommitResult, with a safety deadline. This is
+			// the mongo-recommended retry loop; without it a WriteConflict
+			// under concurrency fails the caller instead of being retried.
+			// The driver repeats the callback at once, so the pause is ours:
+			// otherwise callers that wait for one document load the primary
+			// with transactions that conflict again.
+			var maxPause time.Duration
 			_, txErr := sessCtx.WithTransaction(ctxWithCb, func(txCtx mongo.SessionContext) (interface{}, error) {
 				cbs.fns = cbs.fns[:0]
+				if maxPause > 0 {
+					select {
+					case <-txCtx.Done():
+					case <-time.After(rand.N(maxPause)):
+					}
+				}
+				maxPause = min(max(maxPause*3/2, txMinRetryPause), txMaxRetryPause)
+				// without a primary the driver labels a cancelled operation as transient,
+				// and WithTransaction would repeat it in a busy loop
+				if ctxErr := txCtx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
 				return nil, f(txCtx)
 			})
 			return txErr
