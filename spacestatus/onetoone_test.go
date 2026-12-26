@@ -371,13 +371,19 @@ func TestSpaceStatus_OneToOneChangeStatus(t *testing.T) {
 	defer fx.Finish(t)
 	s := fx.newOneToOneSpaces(t, anyOneToOneSpaceType)
 
-	_, err := fx.ChangeStatus(ctx, StatusChange{
-		DeletionPayload: []byte("payload"),
-		Identity:        s.first,
-		SpaceId:         s.oneToOne,
-		Status:          SpaceStatusDeletionPending,
-	})
-	require.ErrorIs(t, err, coordinatorproto.ErrUnexpected)
+	for _, member := range []crypto.PubKey{s.first, s.second} {
+		// without an id the change would match any space of the member
+		for _, spaceId := range []string{s.oneToOne, ""} {
+			_, err := fx.ChangeStatus(ctx, StatusChange{
+				DeletionPayload: []byte("payload"),
+				Identity:        member,
+				SpaceId:         spaceId,
+				Status:          SpaceStatusDeletionPending,
+			})
+			require.ErrorIs(t, err, coordinatorproto.ErrUnexpected)
+		}
+	}
+	fx.requireStatus(t, s.regular, SpaceStatusCreated)
 	fx.requireLiveOneToOne(t, s)
 	assert.Empty(t, fx.logged(t, s.oneToOne))
 }
