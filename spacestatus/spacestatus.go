@@ -821,13 +821,14 @@ func (s *spaceStatus) newStatus(ctx context.Context, spaceId string, identity cr
 		if err != nil && !notFound {
 			return err
 		}
-		if entry.Status == SpaceStatusCreated && !notFound {
+		live := entry.Status == SpaceStatusCreated && !notFound
+		if live && entry.Type != SpaceTypeOneToOne {
 			// save back compatibility
 			return nil
 		}
-		if notFound || force {
-			// a deleted account registers and revives nothing; an identity
-			// that still has a live tech space keeps registering
+		if live || notFound || force {
+			// a deleted account registers and revives nothing, and signs no 1-1 space that stays for the
+			// other member; an identity that still has a live tech space keeps registering
 			deleted, err := s.accountDeletedTx(txCtx, identity.Account())
 			if err != nil {
 				return err
@@ -835,6 +836,9 @@ func (s *spaceStatus) newStatus(ctx context.Context, spaceId string, identity cr
 			if deleted {
 				return coordinatorproto.ErrAccountIsDeleted
 			}
+		}
+		if live {
+			return nil
 		}
 		// only a child that takes a place is checked against the limit
 		takesPlace := isChild && TakesChildPlace(!notFound, entry, force)

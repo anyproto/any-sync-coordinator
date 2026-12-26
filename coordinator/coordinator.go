@@ -628,7 +628,8 @@ func (c *coordinator) MakeSpaceShareable(ctx context.Context, spaceId string) (e
 	if err != nil {
 		return
 	}
-	if statusEntry.Identity != pubKey.Account() {
+	// a 1-1 space has no owner, and its two members are the only ones it can have
+	if statusEntry.Identity != pubKey.Account() || statusEntry.Type == spacestatus.SpaceTypeOneToOne {
 		return coordinatorproto.ErrForbidden
 	}
 	if statusEntry.Status != spacestatus.SpaceStatusCreated {

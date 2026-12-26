@@ -21,7 +21,7 @@ func TestOneToOneScenario_AccountDeletion(t *testing.T) {
 	require.NoError(t, n.sign(staying, newTechSpace(t, staying), false))
 	payload, err := spacepayloads.StoragePayloadForOneToOneSpaceWithType(leaving.SignKey, staying.SignKey.GetPublic(), spacepayloads.SpaceTypeOneToOneAny)
 	require.NoError(t, err)
-	oneToOne := space{id: payload.SpaceHeaderWithId.Id, header: payload.SpaceHeaderWithId.RawHeader}
+	oneToOne := space{id: payload.SpaceHeaderWithId.Id, header: payload.SpaceHeaderWithId.RawHeader, root: payload.AclWithId}
 	// the account that leaves is the one the space is stored under
 	require.NoError(t, n.sign(leaving, oneToOne, false))
 	require.NoError(t, n.sign(staying, oneToOne, false))
@@ -30,14 +30,19 @@ func TestOneToOneScenario_AccountDeletion(t *testing.T) {
 		assert.Equal(t, coordinatorproto.SpaceStatus_SpaceStatusCreated, n.statusCheck(staying, oneToOne.id).Status)
 		require.NoError(t, n.signOnly(staying, oneToOne, false))
 	}
+	requireLeft := func() {
+		require.ErrorIs(t, n.signOnly(leaving, oneToOne, false), coordinatorproto.ErrAccountIsDeleted)
+	}
 	require.ErrorIs(t, n.deleteByStatusChange(leaving, oneToOne.id), coordinatorproto.ErrUnexpected)
 	requireLive()
 	require.NoError(t, n.deleteAccount(leaving))
 	assert.Equal(t, spacestatus.SpaceStatusDeletionPending, n.status(own.id).Status)
 	requireLive()
+	requireLeft()
 	n.endDeletionPeriod(own.id)
 	n.endDeletionPeriod(tech.id)
 	requireLive()
+	requireLeft()
 
 	records, _, err := n.c.deletionLog.GetAfter(context.Background(), "", 0)
 	require.NoError(t, err)
