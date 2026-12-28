@@ -321,6 +321,38 @@ func TestSpaceStatus_OneToOneSweep(t *testing.T) {
 		assert.Equal(t, 1, purges, "a run that is out of time tries no more spaces")
 		fx.requireLiveOneToOne(t, s)
 	})
+	t.Run("a run restores every 1-1 space, also after one that fails", func(t *testing.T) {
+		fx := newFixture(t, 1, 0)
+		defer fx.Finish(t)
+		var spaces []oneToOneSpaces
+		for range 3 {
+			s := fx.newOneToOneSpaces(t, anyOneToOneSpaceType)
+			fx.setDeletion(t, s.oneToOne, account, time.Hour)
+			spaces = append(spaces, s)
+		}
+		var failed string
+		sweeper := fx.sweeper()
+		sweeper.deleter = func(ctx context.Context, entry *StatusEntry) error {
+			if failed == "" {
+				failed = entry.SpaceId
+				return errUnreadable
+			}
+			return fx.delayed.delSender(ctx, entry)
+		}
+
+		require.NoError(t, sweeper.delete(ctx))
+		for _, s := range spaces {
+			if s.oneToOne == failed {
+				fx.requireStatus(t, s.oneToOne, SpaceStatusDeletionPending)
+			} else {
+				fx.requireLiveOneToOne(t, s)
+			}
+		}
+		fx.sweep(t)
+		for _, s := range spaces {
+			fx.requireLiveOneToOne(t, s)
+		}
+	})
 	t.Run("a restore that can't read the deletion log writes nothing", func(t *testing.T) {
 		fx := newFixture(t, 1, 0)
 		defer fx.Finish(t)
