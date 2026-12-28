@@ -372,18 +372,33 @@ func TestSpaceStatus_OneToOneChangeStatus(t *testing.T) {
 	s := fx.newOneToOneSpaces(t, anyOneToOneSpaceType)
 
 	for _, member := range []crypto.PubKey{s.first, s.second} {
-		// without an id the change would match any space of the member
-		for _, spaceId := range []string{s.oneToOne, ""} {
-			_, err := fx.ChangeStatus(ctx, StatusChange{
-				DeletionPayload: []byte("payload"),
-				Identity:        member,
-				SpaceId:         spaceId,
-				Status:          SpaceStatusDeletionPending,
-			})
-			require.ErrorIs(t, err, coordinatorproto.ErrUnexpected)
-		}
+		_, err := fx.ChangeStatus(ctx, StatusChange{
+			DeletionPayload: []byte("payload"),
+			Identity:        member,
+			SpaceId:         s.oneToOne,
+			Status:          SpaceStatusDeletionPending,
+		})
+		require.ErrorIs(t, err, coordinatorproto.ErrUnexpected)
 	}
-	fx.requireStatus(t, s.regular, SpaceStatusCreated)
 	fx.requireLiveOneToOne(t, s)
 	assert.Empty(t, fx.logged(t, s.oneToOne))
+}
+
+func TestSpaceStatus_EmptySpaceId(t *testing.T) {
+	fx := newFixture(t, 2, 0)
+	defer fx.Finish(t)
+	_, owner, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	require.NoError(t, fx.NewStatus(ctx, "live", owner, SpaceTypeRegular, anySpaceType, false))
+	require.NoError(t, fx.NewStatus(ctx, "pending", owner, SpaceTypeRegular, anySpaceType, false))
+	fx.setDeletion(t, "pending", coordinatorproto.DeletionPayloadType_Confirm, time.Hour)
+
+	_, err = fx.Status(ctx, "")
+	require.ErrorIs(t, err, coordinatorproto.ErrSpaceNotExists)
+	for _, status := range []int{SpaceStatusDeletionPending, SpaceStatusCreated} {
+		_, err = fx.ChangeStatus(ctx, StatusChange{DeletionPayload: []byte("payload"), Identity: owner, Status: status})
+		require.ErrorIs(t, err, coordinatorproto.ErrUnexpected)
+	}
+	fx.requireStatus(t, "live", SpaceStatusCreated)
+	fx.requireStatus(t, "pending", SpaceStatusDeletionPending)
 }

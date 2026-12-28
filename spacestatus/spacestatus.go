@@ -163,7 +163,8 @@ func (s *spaceStatus) RegisterOwnerChangeHook(fn func(txCtx mongo.SessionContext
 }
 
 type findStatusQuery struct {
-	SpaceId  string `bson:"_id,omitempty"`
+	// SpaceId is always in the query: without it, an empty id would match any space
+	SpaceId  string `bson:"_id"`
 	Status   *int   `bson:"status,omitempty"`
 	Type     *int   `bson:"type,omitempty"`
 	Identity string `bson:"identity,omitempty"`
@@ -416,10 +417,6 @@ func (s *spaceStatus) markFinalDeletionTx(txCtx mongo.SessionContext, spaceId st
 }
 
 func (s *spaceStatus) ChangeStatus(ctx context.Context, change StatusChange) (entry StatusEntry, err error) {
-	// without an id the queries match any space of the account
-	if change.SpaceId == "" {
-		return StatusEntry{}, coordinatorproto.ErrUnexpected
-	}
 	switch change.Status {
 	case SpaceStatusCreated:
 		err = s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
