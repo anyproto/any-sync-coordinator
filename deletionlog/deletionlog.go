@@ -30,6 +30,8 @@ func New() DeletionLog {
 
 type DeletionLog interface {
 	GetAfter(ctx context.Context, afterId string, limit uint32) (records []Record, hasMore bool, err error)
+	// Last returns the record with the highest id, the one that the nodes read last
+	Last(ctx context.Context) (rec Record, err error)
 	Add(ctx context.Context, spaceId, fileGroup string, status Status) (id string, err error)
 	AddOwnershipChange(ctx context.Context, spaceId, fileGroup, aclRecordId string) (id string, err error)
 	app.ComponentRunnable
@@ -115,6 +117,11 @@ func (d *deletionLog) GetAfter(ctx context.Context, afterId string, limit uint32
 		records = records[:len(records)-1]
 		hasMore = true
 	}
+	return
+}
+
+func (d *deletionLog) Last(ctx context.Context) (rec Record, err error) {
+	err = d.coll.FindOne(ctx, bson.D{}, options.FindOne().SetSort(bson.D{{"_id", -1}})).Decode(&rec)
 	return
 }
 

@@ -87,6 +87,8 @@ var (
 	// take none: the deletion of the child became final after the caller read its status. The caller
 	// reads the status again and decides anew.
 	ErrChildTakesPlace = errors.New("the sign of the child space takes a place")
+
+	errRestoreNotLast = errors.New("the restore is not the last record of the deletion log")
 )
 
 const collName = "spaces"
@@ -161,7 +163,8 @@ func (s *spaceStatus) RegisterOwnerChangeHook(fn func(txCtx mongo.SessionContext
 }
 
 type findStatusQuery struct {
-	SpaceId  string `bson:"_id,omitempty"`
+	// SpaceId is always in the query: without it, an empty id would match any space
+	SpaceId  string `bson:"_id"`
 	Status   *int   `bson:"status,omitempty"`
 	Type     *int   `bson:"type,omitempty"`
 	Identity string `bson:"identity,omitempty"`
@@ -234,11 +237,12 @@ func (s *spaceStatus) AccountDelete(ctx context.Context, payload AccountDeletion
 		if !live {
 			return coordinatorproto.ErrAccountIsDeleted
 		}
-		status := SpaceStatusCreated
-		// Find all spaces with SpaceStatusCreated status for the given identity
-		cursor, err := s.spaces.Find(txCtx, findStatusQuery{
-			Status:   &status,
-			Identity: identity,
+		// Find all spaces with SpaceStatusCreated status for the given identity. A 1-1 space is not among
+		// them: it belongs to both of its members, and its identity is only the one that signed it first.
+		cursor, err := s.spaces.Find(txCtx, bson.M{
+			"status":   SpaceStatusCreated,
+			"identity": identity,
+			"type":     bson.M{"$ne": SpaceTypeOneToOne},
 		})
 		if err != nil {
 			return unexpectedOrTransient(err)
@@ -445,6 +449,14 @@ func (s *spaceStatus) ChangeStatus(ctx context.Context, change StatusChange) (en
 		var final bool
 		err = s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
 			final = false
+			current, err := s.getEntryTx(txCtx, change.SpaceId)
+			if err != nil {
+				return unexpectedOrTransient(err)
+			}
+			// a 1-1 space belongs to both of its members, so neither of them deletes it
+			if current.Type == SpaceTypeOneToOne {
+				return coordinatorproto.ErrUnexpected
+			}
 			// a deletion that is final becomes the one of the owner of the parent
 			if change.ByParentOwner {
 				if final, err = s.markFinalDeletionTx(txCtx, change.SpaceId); final || err != nil {
@@ -814,13 +826,14 @@ func (s *spaceStatus) newStatus(ctx context.Context, spaceId string, identity cr
 		if err != nil && !notFound {
 			return err
 		}
-		if entry.Status == SpaceStatusCreated && !notFound {
+		live := entry.Status == SpaceStatusCreated && !notFound
+		if live && entry.Type != SpaceTypeOneToOne {
 			// save back compatibility
 			return nil
 		}
-		if notFound || force {
-			// a deleted account registers and revives nothing; an identity
-			// that still has a live tech space keeps registering
+		if live || notFound || force {
+			// a deleted account registers and revives nothing, and signs no 1-1 space that stays for the
+			// other member; an identity that still has a live tech space keeps registering
 			deleted, err := s.accountDeletedTx(txCtx, identity.Account())
 			if err != nil {
 				return err
@@ -828,6 +841,9 @@ func (s *spaceStatus) newStatus(ctx context.Context, spaceId string, identity cr
 			if deleted {
 				return coordinatorproto.ErrAccountIsDeleted
 			}
+		}
+		if live {
+			return nil
 		}
 		// only a child that takes a place is checked against the limit
 		takesPlace := isChild && TakesChildPlace(!notFound, entry, force)
@@ -1008,21 +1024,60 @@ func (s *spaceStatus) Run(ctx context.Context) (err error) {
 			Keys:    bson.D{{Key: "parentSpaceId", Value: 1}, {Key: "status", Value: 1}},
 			Options: options.Index().SetPartialFilterExpression(bson.M{"parentSpaceId": bson.M{"$exists": true}}),
 		},
+		// serves the deleter, which looks for the few spaces in deletion in every period
+		{
+			Keys:    bson.D{{Key: "status", Value: 1}, {Key: "type", Value: 1}, {Key: "toBeDeletedTimestamp", Value: 1}},
+			Options: options.Index().SetPartialFilterExpression(bson.M{"status": SpaceStatusDeletionPending}),
+		},
 	}); err != nil {
 		return err
 	}
-	s.deleter.Run(s.spaces, func(ctx context.Context, spaceId string) error {
-		_, err = s.setStatus(
-			ctx,
-			StatusChange{
-				Status:  SpaceStatusDeleted,
-				SpaceId: spaceId,
-			},
-			SpaceStatusDeletionPending,
-		)
-		return err
-	})
+	s.deleter.Run(s.spaces, s.finishDeletion)
 	return
+}
+
+// finishDeletion ends the deletion of a pending space. A 1-1 space is restored: it belongs to both of
+// its members, and the deletion was made for only one of them.
+func (s *spaceStatus) finishDeletion(ctx context.Context, entry *StatusEntry) (err error) {
+	if entry.Type == SpaceTypeOneToOne {
+		return s.restoreOneToOne(ctx, entry.SpaceId)
+	}
+	_, err = s.setStatus(ctx, StatusChange{Status: SpaceStatusDeleted, SpaceId: entry.SpaceId}, SpaceStatusDeletionPending)
+	return err
+}
+
+func (s *spaceStatus) restoreOneToOne(ctx context.Context, spaceId string) (err error) {
+	err = s.db.Tx(ctx, func(txCtx mongo.SessionContext) error {
+		entry, err := s.modifyStatus(txCtx, StatusChange{Status: SpaceStatusCreated, SpaceId: spaceId}, SpaceStatusDeletionPending)
+		if err != nil {
+			return err
+		}
+		id, err := s.deletionLog.Add(txCtx, spaceId, entry.Identity, deletionlog.StatusOk)
+		if err != nil {
+			return err
+		}
+		// The ids of records that two coordinators add in the same second are in no order, and a node
+		// reads only what comes after the last record it saw, of any space. When the restore is not
+		// the last one, nothing is written and the next run tries again. The check doesn't see a record
+		// that another transaction commits at the same moment.
+		last, err := s.deletionLog.Last(txCtx)
+		if err != nil {
+			return err
+		}
+		if last.Id.Hex() != id {
+			return errRestoreNotLast
+		}
+		return nil
+	})
+	switch {
+	case err == nil:
+		log.Info("restored a 1-1 space that was in deletion", zap.String("spaceId", spaceId))
+	case errors.Is(err, errRestoreNotLast), errors.Is(err, coordinatorproto.ErrSpaceIsCreated), ctx.Err() != nil:
+		// it waits for the next run, another coordinator restored it, or this one stops
+	default:
+		log.Warn("failed to restore a 1-1 space that is in deletion", zap.String("spaceId", spaceId), zap.Error(err))
+	}
+	return err
 }
 
 func (s *spaceStatus) Close(ctx context.Context) (err error) {
